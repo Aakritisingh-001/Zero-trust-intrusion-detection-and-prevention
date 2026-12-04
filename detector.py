@@ -1,286 +1,645 @@
-# ═══════════════════════════════════════════════════════════════
-#   Zero Trust IDPS  |  detector.py
-#   The Detection Engine
-#
-#   ARCHITECTURE — Two-Layer Zero Trust Model:
-#
-#   LAYER 1 — ZERO TRUST GATE (runs on EVERY packet)
-#   ┌─────────────────────────────────────────────────┐
-#   │  Who are you? Is your IP in the trusted list?   │
-#   │  NO  → Block immediately. Don't analyse at all. │
-#   │  YES → You may pass to Layer 2.                 │
-#   └─────────────────────────────────────────────────┘
-#
-#   LAYER 2 — BEHAVIORAL ANALYSIS (only trusted IPs reach here)
-#   ┌─────────────────────────────────────────────────┐
-#   │  What are you doing?                            │
-#   │  Port scanning?   → Alert + lose trust score    │
-#   │  SSH brute force? → Alert + lose trust score    │
-#   │  ICMP flooding?   → Alert + lose trust score    │
-#   │  Trust score hits 0 → treated as untrusted      │
-#   └─────────────────────────────────────────────────┘
-#
-#   KEY ZERO TRUST PRINCIPLES IMPLEMENTED:
-#   ✅ Never Trust, Always Verify — every packet verified, every time
-#   ✅ Assume Breach — even whitelisted IPs are monitored
-#   ✅ Least Privilege — unknown IPs get zero access
-#   ✅ Continuous Monitoring — trust score updated per packet
-#   ✅ Dynamic Trust — good IPs can become untrusted by behaviour
-# ═══════════════════════════════════════════════════════════════
+"""
+detector.py — Two-Layer Zero Trust Intrusion Detection & Prevention Engine
 
+ARCHITECTURE:
+  LAYER 1 — ZERO TRUST GATE (runs on every packet)
+    Checks whether source IP is in TRUSTED_IPS.
+    Unknown IP -> Score = 0 -> Policy = BLOCK (drops at Layer 1; Layer 2 does not run).
+
+  LAYER 2 — BEHAVIORAL ANALYSIS (runs only for trusted / restricted IPs)
+    60-second sliding-window inspection:
+      - Port Scan (>= 10 unique dst ports / 60s) -> -40 trust
+      - SSH Brute Force (>= 5 hits to :22 / 60s)  -> -60 trust
+      - ICMP Flood (>= 20 ICMP packets / 60s)     -> -35 trust
+      - TCP SYN Flood (>= 30 SYN packets / 60s)   -> -35 trust
+
+  POLICY ENGINE & PREVENTION:
+    Trust >= 70  -> ALLOW
+    Trust 30-69  -> RESTRICT
+    Trust < 30   -> BLOCK (Quarantined + Optional Windows Firewall Block)
+"""
+
+import atexit
+import ctypes
+import ipaddress
+import os
+import socket
+import subprocess
 import threading
-from collections import defaultdict
+import time
+from collections import defaultdict, deque
 from datetime import datetime
 
-# ── TRUSTED IP WHITELIST ────────────────────────────────────
-# Only these IPs start with full trust
-# Add your Windows/router IP here for live mode
-TRUSTED_IPS = {
-    "127.0.0.1",
-    "192.168.1.1",
-    # "192.168.56.1",  ← add your Windows VMware IP for live mode
-}
+import logger_db
 
-# ── DETECTION THRESHOLDS (per 60 second window) ─────────────
-PORT_SCAN_THRESHOLD  = 10   # unique ports from same IP
-ICMP_FLOOD_THRESHOLD = 20   # ICMP packets from same IP
-SSH_BRUTE_THRESHOLD  = 5    # SSH connection attempts from same IP
+RULE_PREFIX = "ZT_IDPS_BLOCK_"
 
-# Network interface (None = auto-detect)
-NETWORK_INTERFACE = None
 
-# ── TRUST SCORE SYSTEM ──────────────────────────────────────
-# Every IP gets a trust score:
-#   100  = Fully trusted (in whitelist, clean behaviour)
-#   50   = Partially trusted (suspicious activity detected)
-#   0    = No trust (either unknown IP or lost all trust)
-#
-# Trust penalties:
-PENALTY_PORT_SCAN   = 40   # port scanning loses 40 points
-PENALTY_ICMP_FLOOD  = 30   # flood loses 30 points
-PENALTY_SSH_BRUTE   = 60   # brute force loses 60 points
+def _get_local_host_ips():
+    ips = {"127.0.0.1", "192.168.1.1", "192.168.138.1"}
+    try:
+        hostname = socket.gethostname()
+        _, _, addr_list = socket.gethostbyname_ex(hostname)
+        for addr in addr_list:
+            if "." in addr:
+                ips.add(addr)
+    except Exception:
+        pass
+    return ips
 
-# ── SHARED STATE ─────────────────────────────────────────────
-alerts      = []            # all alerts — dashboard reads this
-trust_store = {}            # ip → {score, status, first_seen, packets}
-_lock       = threading.Lock()
 
-# Per-IP behavioural counters
-_ports = defaultdict(set)   # ip → set of destination ports seen
-_icmp  = defaultdict(int)   # ip → ICMP packet count
-_ssh   = defaultdict(int)   # ip → SSH SYN count
+# Host/infrastructure IPs that must never lock out this machine
+PROTECTED_SELF_IPS = _get_local_host_ips()
 
-# ── SCAPY CHECK ──────────────────────────────────────────────
+# Whitelisted IPs allowed past Layer 1 (starts with local infrastructure)
+TRUSTED_IPS = set(PROTECTED_SELF_IPS)
+
+# Detection thresholds (60-second sliding window)
+WINDOW_SECONDS = 60
+PORT_SCAN_THRESHOLD = 10
+ICMP_FLOOD_THRESHOLD = 20
+SSH_BRUTE_THRESHOLD = 5
+SYN_FLOOD_THRESHOLD = 30
+
+# Trust penalties
+PENALTY_PORT_SCAN = 40
+PENALTY_ICMP_FLOOD = 35
+PENALTY_SSH_BRUTE = 60
+PENALTY_SYN_FLOOD = 35
+
+# Shared runtime state
+alerts = []               # Session alert feed
+trust_store = {}          # ip -> {score, status, first_seen, packets, blocked_packets, violations}
+normal_checks = []        # Verified ALLOW events from Normal Flow button
+firewall_blocked = set()  # IPs currently blocked via Windows Firewall rule
+_lock = threading.Lock()
+
+# Sliding-window counters per IP
+_port_events = defaultdict(deque)  # ip -> deque[(timestamp, dst_port)]
+_ssh_events = defaultdict(deque)   # ip -> deque[timestamp]
+_icmp_events = defaultdict(deque)  # ip -> deque[timestamp]
+_syn_events = defaultdict(deque)   # ip -> deque[timestamp]
+
+# Engine status
+_stop_event = threading.Event()
+_last_capture_error = None
+firewall_enforcement_enabled = False
+
+# Scapy availability check
 try:
-    from scapy.all import sniff, IP, TCP, ICMP
+    from scapy.all import ICMP, IP, TCP, conf, get_if_list, sniff
     REAL_MODE = True
 except Exception:
     REAL_MODE = False
-    class IP: pass
-    class TCP: pass
-    class ICMP: pass
+    conf = None
+
+    class IP:
+        pass
+
+    class TCP:
+        pass
+
+    class ICMP:
+        pass
 
 
-# ── TRUST STORE HELPERS ─────────────────────────────────────
-def _init_trust(ip):
-    """Initialise an IP in the trust store."""
-    if ip not in trust_store:
-        trust_store[ip] = {
-            "score":      100 if ip in TRUSTED_IPS else 0,
-            "status":     "TRUSTED" if ip in TRUSTED_IPS else "BLOCKED",
-            "first_seen": datetime.now().strftime("%H:%M:%S"),
-            "packets":    0,
-            "violations": 0,
-        }
+def is_admin():
+    """Return True if running with Administrator privileges on Windows."""
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
 
-def _get_trust_status(ip):
-    """Return trust status based on current score."""
-    score = trust_store.get(ip, {}).get("score", 0)
+
+def list_interfaces():
+    """
+    Return available capture interfaces as (label, scapy_name) tuples.
+    Prioritizes VMware VMnet8 so Kali NAT demos work out of the box,
+    while working safely on any teammate's laptop.
+    """
+    if not REAL_MODE:
+        return [("Demo / Cloud Mode (No Packet Driver)", None)]
+
+    choices = []
+    vmnet8_entry = None
+    try:
+        if conf is not None and hasattr(conf, "ifaces"):
+            for iface_obj in conf.ifaces.values():
+                desc = getattr(iface_obj, "description", "") or getattr(iface_obj, "name", "")
+                dev = getattr(iface_obj, "network_name", None) or getattr(iface_obj, "name", None)
+                ip_addr = getattr(iface_obj, "ip", "") or ""
+                if not dev or "loopback" in desc.lower():
+                    continue
+                label = f"{desc} ({ip_addr})" if ip_addr and ip_addr != "0.0.0.0" else desc
+                if "vmnet8" in desc.lower() or "192.168.138." in str(ip_addr):
+                    vmnet8_entry = (f"{label} [Recommended: VMware NAT]", dev)
+                else:
+                    choices.append((label, dev))
+    except Exception:
+        pass
+
+    if not choices and vmnet8_entry is None:
+        try:
+            for dev in get_if_list():
+                if "D2A922F5-B1A4-432E-B3EB-3B8FF4CC107D" in dev:
+                    vmnet8_entry = ("VMware Network Adapter VMnet8 [Recommended]", dev)
+                else:
+                    choices.append((dev, dev))
+        except Exception:
+            pass
+
+    ordered = []
+    if vmnet8_entry:
+        ordered.append(vmnet8_entry)
+    ordered.extend(choices)
+    ordered.append(("System Default (Auto)", None))
+    return ordered
+
+
+def get_default_interface():
+    ifaces = list_interfaces()
+    return ifaces[0][1] if ifaces else None
+
+
+NETWORK_INTERFACE = get_default_interface()
+
+
+# ── WINDOWS FIREWALL PREVENTION HELPERS ──────────────────────
+def _is_safe_firewall_target(ip, manual=False):
+    """
+    Ensure we never block localhost, our own Windows adapters,
+    virtual NAT gateways (.1/.2), or background public internet IPs.
+    """
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+
+    if ip in PROTECTED_SELF_IPS:
+        return False
+    if addr.is_loopback or addr.is_multicast or addr.is_link_local or addr.is_unspecified:
+        return False
+    # Never block subnet gateway/router (.1 or .2)
+    last_octet = int(str(addr).split(".")[-1])
+    if last_octet in (1, 2, 255):
+        return False
+    # Auto-blocking only targets private/lab LAN IPs (e.g. Kali 192.168.138.135)
+    if not manual and not addr.is_private:
+        return False
+    return True
+
+
+def apply_firewall_block(ip, manual=False):
+    """
+    Create an inbound Windows Firewall block rule for the attacker IP.
+    Returns (success: bool, message: str).
+    """
+    if not _is_safe_firewall_target(ip, manual=manual):
+        return False, f"Protected or non-lab IP skipped ({ip})"
+
+    if os.name != "nt" or not is_admin():
+        return False, "Simulated policy quarantine (Windows Admin required for OS firewall)"
+
+    if ip in firewall_blocked:
+        return True, f"Already blocked in Windows Firewall ({ip})"
+
+    rule_name = f"{RULE_PREFIX}{ip}"
+    try:
+        # Remove stale rule with same name first if any
+        subprocess.run(
+            ["netsh", "advfirewall", "firewall", "delete", "rule", f"name={rule_name}"],
+            capture_output=True, text=True, timeout=5,
+        )
+        res = subprocess.run(
+            [
+                "netsh", "advfirewall", "firewall", "add", "rule",
+                f"name={rule_name}", "dir=in", "action=block", f"remoteip={ip}",
+            ],
+            capture_output=True, text=True, timeout=5,
+        )
+        if res.returncode == 0:
+            firewall_blocked.add(ip)
+            logger_db.log_trust_change(
+                ip,
+                trust_store.get(ip, {}).get("score", 0),
+                trust_store.get(ip, {}).get("score", 0),
+                "BLOCKED",
+                "FIREWALL_BLOCK",
+                f"Added Windows Firewall rule {rule_name}",
+            )
+            return True, f"Windows Firewall blocked {ip} ({rule_name})"
+        return False, (res.stderr or res.stdout or "netsh failed").strip()
+    except Exception as e:
+        return False, str(e)
+
+
+def remove_firewall_block(ip):
+    """Delete the Windows Firewall block rule for an IP."""
+    rule_name = f"{RULE_PREFIX}{ip}"
+    firewall_blocked.discard(ip)
+    if os.name != "nt" or not is_admin():
+        return True, f"Removed policy quarantine for {ip}"
+
+    try:
+        subprocess.run(
+            ["netsh", "advfirewall", "firewall", "delete", "rule", f"name={rule_name}"],
+            capture_output=True, text=True, timeout=5,
+        )
+        logger_db.log_trust_change(
+            ip,
+            trust_store.get(ip, {}).get("score", 0),
+            trust_store.get(ip, {}).get("score", 0),
+            trust_store.get(ip, {}).get("status", "TRUSTED"),
+            "FIREWALL_UNBLOCK",
+            f"Removed Windows Firewall rule {rule_name}",
+        )
+        return True, f"Windows Firewall rule removed for {ip}"
+    except Exception as e:
+        return False, str(e)
+
+
+def clear_all_firewall_rules():
+    """Remove all firewall rules created by this ZT-IDPS session."""
+    for ip in list(firewall_blocked):
+        remove_firewall_block(ip)
+
+
+atexit.register(clear_all_firewall_rules)
+
+
+# ── TRUST STORE & POLICY ENGINE ──────────────────────────────
+def _score_to_status(score):
     if score >= 70:
         return "TRUSTED"
-    elif score >= 30:
+    if score >= 30:
         return "SUSPICIOUS"
-    else:
-        return "BLOCKED"
-
-def _penalise(ip, points, reason):
-    """Reduce an IP's trust score and update its status."""
-    if ip in trust_store:
-        trust_store[ip]["score"]      = max(0, trust_store[ip]["score"] - points)
-        trust_store[ip]["violations"] += 1
-        trust_store[ip]["status"]     = _get_trust_status(ip)
+    return "BLOCKED"
 
 
-# ── POLICY ENGINE — converts trust score to access decision ──
-# This is the Zero Trust policy enforcement point.
-#   Trust >= 70  →  ALLOW    (trusted, clean behaviour)
-#   Trust 30–69  →  RESTRICT (suspicious, monitored closely)
-#   Trust < 30   →  BLOCK    (untrusted or confirmed threat)
 def _policy_action(src_ip):
     score = trust_store.get(src_ip, {}).get("score", 0)
     if score >= 70:
         return "ALLOW"
-    elif score >= 30:
+    if score >= 30:
         return "RESTRICT"
-    else:
-        return "BLOCK"
+    return "BLOCK"
 
-# ── REASON GENERATOR — explains why the alert was raised ────
-_reasons = {
+
+def _init_trust(ip):
+    if ip not in trust_store:
+        is_trusted = ip in TRUSTED_IPS
+        trust_store[ip] = {
+            "score": 100 if is_trusted else 0,
+            "status": "TRUSTED" if is_trusted else "BLOCKED",
+            "first_seen": datetime.now().strftime("%H:%M:%S"),
+            "packets": 0,
+            "blocked_packets": 0,
+            "violations": 0,
+        }
+
+
+def _get_trust_status(ip):
+    return _score_to_status(trust_store.get(ip, {}).get("score", 0))
+
+
+def _penalise(ip, points, reason):
+    """Reduce trust score for non-infrastructure IPs and enforce block if score < 30."""
+    if ip not in trust_store:
+        return
+    old_score = trust_store[ip]["score"]
+    if ip not in PROTECTED_SELF_IPS and points > 0:
+        trust_store[ip]["score"] = max(0, old_score - points)
+    trust_store[ip]["violations"] += 1
+    new_score = trust_store[ip]["score"]
+    new_status = _score_to_status(new_score)
+    trust_store[ip]["status"] = new_status
+    action = _policy_action(ip)
+
+    if new_score != old_score:
+        logger_db.log_trust_change(ip, old_score, new_score, new_status, action, reason)
+
+    if action == "BLOCK" and firewall_enforcement_enabled:
+        apply_firewall_block(ip, manual=False)
+
+
+def _clear_ip_windows(ip):
+    _port_events[ip].clear()
+    _ssh_events[ip].clear()
+    _icmp_events[ip].clear()
+    _syn_events[ip].clear()
+
+
+def trust_ip(ip, reason="Unblocked and whitelisted by admin"):
+    """Whitelist an IP, remove any firewall block, and restore trust score to 100."""
+    ip = ip.strip()
+    if not ip:
+        return
+    with _lock:
+        old_score = trust_store.get(ip, {}).get("score", 0)
+        TRUSTED_IPS.add(ip)
+        _init_trust(ip)
+        trust_store[ip]["score"] = 100
+        trust_store[ip]["status"] = "TRUSTED"
+        _clear_ip_windows(ip)
+        remove_firewall_block(ip)
+        logger_db.log_trust_change(ip, old_score, 100, "TRUSTED", "ALLOW", reason)
+
+
+def untrust_ip(ip, reason="Removed from whitelist by admin"):
+    """Remove a non-infrastructure IP from TRUSTED_IPS and block it."""
+    ip = ip.strip()
+    if not ip or ip in PROTECTED_SELF_IPS:
+        return False
+    with _lock:
+        old_score = trust_store.get(ip, {}).get("score", 0)
+        TRUSTED_IPS.discard(ip)
+        _init_trust(ip)
+        trust_store[ip]["score"] = 0
+        trust_store[ip]["status"] = "BLOCKED"
+        _clear_ip_windows(ip)
+        logger_db.log_trust_change(ip, old_score, 0, "BLOCKED", "BLOCK", reason)
+        if firewall_enforcement_enabled:
+            apply_firewall_block(ip, manual=True)
+    return True
+
+
+def quarantine_ip(ip, enforce_os_fw=True, reason="Manually blocked by admin"):
+    """Immediately drop trust score to 0 and apply firewall block if enabled."""
+    ip = ip.strip()
+    if not ip or ip in PROTECTED_SELF_IPS:
+        return False, "Cannot block protected local infrastructure IP."
+    with _lock:
+        old_score = trust_store.get(ip, {}).get("score", 0)
+        TRUSTED_IPS.discard(ip)
+        _init_trust(ip)
+        trust_store[ip]["score"] = 0
+        trust_store[ip]["status"] = "BLOCKED"
+        logger_db.log_trust_change(ip, old_score, 0, "BLOCKED", "BLOCK", reason)
+        if enforce_os_fw:
+            ok, msg = apply_firewall_block(ip, manual=True)
+            return True, msg
+        return True, f"Policy quarantined {ip} (Score 0 / BLOCK)"
+
+
+# ── REASON GENERATOR ─────────────────────────────────────────
+_REASONS = {
     "Zero Trust Violation": (
-        "Source IP not present in trusted whitelist. "
-        "Zero Trust policy requires explicit authorisation before any access is granted."
+        "Source IP is not in the trusted whitelist. "
+        "Zero Trust Layer 1 denied access before further inspection."
     ),
     "Port Scan": (
-        "Host contacted an unusually high number of distinct destination ports within a "
-        "short time window — consistent with automated reconnaissance (e.g. Nmap sweep)."
+        "Host probed >= 10 distinct destination ports inside a 60s window — "
+        "consistent with automated Nmap port scanning."
     ),
     "SSH Brute Force": (
-        "Repeated TCP SYN packets directed at port 22 from the same source — "
-        "indicative of an automated credential-stuffing or dictionary attack."
+        "Repeated TCP connection attempts to port 22 inside a 60s window — "
+        "consistent with an automated SSH credential brute-force attack."
     ),
     "ICMP Flood": (
-        "Volume of ICMP Echo Request packets from this source exceeds the threshold — "
-        "consistent with a ping flood or network-layer denial-of-service attempt."
+        "ICMP Echo packet volume exceeded threshold in a 60s window — "
+        "consistent with a ping flood / Denial-of-Service attempt."
+    ),
+    "TCP SYN Flood": (
+        "Excessive half-open TCP SYN connection requests in a 60s window — "
+        "consistent with a SYN flood DoS/DDoS attack against a service port."
     ),
 }
 
-def _reason(attack_type):
-    return _reasons.get(attack_type, "Anomalous traffic pattern detected.")
 
-
-# ── ADD AN ALERT ────────────────────────────────────────────
-def add_alert(layer, attack_type, signature, sid, proto,
-              src_ip, src_port, dst_port, severity):
-    now    = datetime.now()
+def add_alert(layer, attack_type, signature, sid, proto, src_ip, src_port, dst_port, severity):
+    now = datetime.now()
     action = _policy_action(src_ip)
-    alerts.append({
-        "Time":       now.strftime("%H:%M:%S"),
-        "Layer":      layer,
-        "Type":       attack_type,
-        "Signature":  signature,
-        "SID":        sid,
-        "Protocol":   proto,
-        "Source IP":  src_ip,
-        "Src Port":   str(src_port),
-        "Dst Port":   str(dst_port),
-        "Severity":   severity,
-        "Action":     action,
-        "Reason":     _reason(attack_type),
-    })
+    alert = {
+        "Time": now.strftime("%H:%M:%S"),
+        "Layer": layer,
+        "Type": attack_type,
+        "Signature": signature,
+        "SID": sid,
+        "Protocol": proto,
+        "Source IP": src_ip,
+        "Src Port": str(src_port),
+        "Dst Port": str(dst_port),
+        "Severity": severity,
+        "Action": action,
+        "Reason": _REASONS.get(attack_type, "Suspicious traffic pattern detected."),
+    }
+    alerts.append(alert)
+    logger_db.log_alert(alert)
     print(f"[{layer:10}] {severity:8} | {action:8} | {attack_type:22} | {src_ip}")
+    return alert
 
 
-# ═══════════════════════════════════════════════════════════════
-#   PACKET HANDLER — called for every captured packet
-# ═══════════════════════════════════════════════════════════════
+# ── SLIDING WINDOW & REAL PACKET HANDLER ─────────────────────
+def _prune_window(ip, now):
+    cutoff = now - WINDOW_SECONDS
+    while _port_events[ip] and _port_events[ip][0][0] < cutoff:
+        _port_events[ip].popleft()
+    while _ssh_events[ip] and _ssh_events[ip][0] < cutoff:
+        _ssh_events[ip].popleft()
+    while _icmp_events[ip] and _icmp_events[ip][0] < cutoff:
+        _icmp_events[ip].popleft()
+    while _syn_events[ip] and _syn_events[ip][0] < cutoff:
+        _syn_events[ip].popleft()
+
+
 def handle_packet(pkt):
     if not pkt.haslayer(IP):
         return
 
     src = pkt[IP].src
+    now = time.time()
 
     with _lock:
-        # Initialise trust store entry for this IP
         _init_trust(src)
-
-        # Track packet count
         trust_store[src]["packets"] += 1
+        _prune_window(src, now)
 
-        # ┌─────────────────────────────────────────────────────┐
-        # │  LAYER 1: ZERO TRUST GATE                          │
-        # │  Runs on EVERY packet. No exceptions.              │
-        # └─────────────────────────────────────────────────────┘
-        trust_status = _get_trust_status(src)
-
-        if trust_status == "BLOCKED":
-            # This IP has zero trust — block immediately
-            # Do NOT pass to Layer 2 — Zero Trust means no second chances
+        # ── LAYER 1: ZERO TRUST GATE ─────────────────────────
+        if _get_trust_status(src) == "BLOCKED":
+            trust_store[src]["blocked_packets"] += 1
             if trust_store[src]["violations"] == 0:
-                # First time seeing this untrusted IP — generate ZT alert
-                _penalise(src, 0, "unknown")  # just mark violation
                 trust_store[src]["violations"] = 1
+                logger_db.log_trust_change(
+                    src, 0, 0, "BLOCKED", "BLOCK", "Unknown IP blocked at Layer 1 ZT Gate"
+                )
+                if firewall_enforcement_enabled:
+                    apply_firewall_block(src, manual=False)
                 add_alert(
                     "ZT Gate",
                     "Zero Trust Violation",
                     "ZT-POLICY: Unknown source — not in trusted whitelist",
-                    "SID:9001", "IP", src, "—", "—", "MEDIUM"
+                    "SID:9001", "IP", src, "—", "—", "MEDIUM",
                 )
-            return  # ← HARD STOP. Layer 2 never runs for untrusted IPs.
+            return  # Hard stop — untrusted sources never pass to Layer 2
 
-        # ┌─────────────────────────────────────────────────────┐
-        # │  LAYER 2: BEHAVIORAL ANALYSIS                      │
-        # │  Only trusted IPs reach here.                      │
-        # │  Even trusted IPs are continuously monitored.      │
-        # └─────────────────────────────────────────────────────┘
-
+        # ── LAYER 2: BEHAVIORAL ANALYSIS ─────────────────────
         if pkt.haslayer(TCP):
             dst_port = pkt[TCP].dport
             src_port = pkt[TCP].sport
+            is_syn = bool(int(pkt[TCP].flags) & 0x02) and not bool(int(pkt[TCP].flags) & 0x10)
 
-            # Rule A: Port Scan — probing many ports
-            _ports[src].add(dst_port)
-            if len(_ports[src]) >= PORT_SCAN_THRESHOLD:
-                count = len(_ports[src])
-                _penalise(src, PENALTY_PORT_SCAN, "port_scan")
+            _port_events[src].append((now, dst_port))
+            unique_ports = {p for _, p in _port_events[src]}
+            if len(unique_ports) >= PORT_SCAN_THRESHOLD:
+                count = len(unique_ports)
+                _penalise(src, PENALTY_PORT_SCAN, f"Port scan ({count} ports in 60s)")
                 add_alert(
                     "Behavioral",
                     "Port Scan",
-                    f"ET SCAN: {count} ports probed — possible Nmap sweep",
-                    "SID:2001219", "TCP", src, src_port, "*", "HIGH"
+                    f"ET SCAN: {count} unique ports probed in 60s — Nmap sweep",
+                    "SID:2001219", "TCP", src, src_port, "*", "HIGH",
                 )
-                _ports[src].clear()
+                _port_events[src].clear()
+                _syn_events[src].clear()
+                return
 
-            # Rule B: SSH Brute Force — hammering port 22
             if dst_port == 22:
-                _ssh[src] += 1
-                if _ssh[src] >= SSH_BRUTE_THRESHOLD:
-                    _penalise(src, PENALTY_SSH_BRUTE, "ssh_brute")
+                _ssh_events[src].append(now)
+                if len(_ssh_events[src]) >= SSH_BRUTE_THRESHOLD:
+                    attempts = len(_ssh_events[src])
+                    _penalise(src, PENALTY_SSH_BRUTE, f"SSH brute force ({attempts} attempts in 60s)")
                     add_alert(
                         "Behavioral",
                         "SSH Brute Force",
-                        f"ET BRUTE: {_ssh[src]} SSH attempts — credential attack",
-                        "SID:2001220", "TCP", src, src_port, "22", "CRITICAL"
+                        f"ET BRUTE: {attempts} SSH attempts in 60s — credential attack",
+                        "SID:2001220", "TCP", src, src_port, "22", "CRITICAL",
                     )
-                    _ssh[src] = 0
+                    _ssh_events[src].clear()
+                    _syn_events[src].clear()
+                    return
 
-        # Rule C: ICMP Flood — ping flood / DoS
+            if is_syn:
+                _syn_events[src].append(now)
+                if len(_syn_events[src]) >= SYN_FLOOD_THRESHOLD:
+                    syn_cnt = len(_syn_events[src])
+                    _penalise(src, PENALTY_SYN_FLOOD, f"TCP SYN flood ({syn_cnt} SYNs in 60s)")
+                    add_alert(
+                        "Behavioral",
+                        "TCP SYN Flood",
+                        f"ET DOS: {syn_cnt} TCP SYN packets to :{dst_port} in 60s — SYN flood",
+                        "SID:2100498", "TCP", src, src_port, str(dst_port), "HIGH",
+                    )
+                    _syn_events[src].clear()
+                    return
+
         if pkt.haslayer(ICMP):
-            _icmp[src] += 1
-            if _icmp[src] >= ICMP_FLOOD_THRESHOLD:
-                _penalise(src, PENALTY_ICMP_FLOOD, "icmp_flood")
+            _icmp_events[src].append(now)
+            if len(_icmp_events[src]) >= ICMP_FLOOD_THRESHOLD:
+                pings = len(_icmp_events[src])
+                _penalise(src, PENALTY_ICMP_FLOOD, f"ICMP flood ({pings} packets in 60s)")
                 add_alert(
                     "Behavioral",
                     "ICMP Flood",
-                    f"ET DOS: {_icmp[src]} ICMP pkts/60s — ping flood",
-                    "SID:2100366", "ICMP", src, "—", "—", "HIGH"
+                    f"ET DOS: {pings} ICMP packets in 60s — ping flood detected",
+                    "SID:2100366", "ICMP", src, "—", "—", "HIGH",
                 )
-                _icmp[src] = 0
+                _icmp_events[src].clear()
 
 
-# ═══════════════════════════════════════════════════════════════
-#   ENGINE START
-# ═══════════════════════════════════════════════════════════════
-def start(demo=False):
+# ── DEMO / SIMULATION HELPERS ────────────────────────────────
+def simulate_normal_traffic(ip="192.168.56.10"):
+    with _lock:
+        TRUSTED_IPS.add(ip)
+        _init_trust(ip)
+        trust_store[ip]["score"] = max(trust_store[ip]["score"], 85)
+        trust_store[ip]["status"] = _score_to_status(trust_store[ip]["score"])
+        trust_store[ip]["packets"] += 10
+        entry = {
+            "Time": datetime.now().strftime("%H:%M:%S"),
+            "Source IP": ip,
+            "Trust Score": trust_store[ip]["score"],
+            "Action": "ALLOW",
+        }
+        normal_checks.append(entry)
+        logger_db.log_trust_change(
+            ip, trust_store[ip]["score"], trust_store[ip]["score"],
+            "TRUSTED", "ALLOW", "Normal traffic verified — below behavioral thresholds",
+        )
+        return entry
+
+
+def simulate_event(layer, atype, sig, sid, proto, ip, sp, dp, sev, pkt_count=15):
+    with _lock:
+        if layer == "ZT Gate":
+            TRUSTED_IPS.discard(ip)
+            _init_trust(ip)
+            old_score = trust_store[ip]["score"]
+            trust_store[ip]["score"] = 0
+            trust_store[ip]["status"] = "BLOCKED"
+            trust_store[ip]["violations"] += 1
+            trust_store[ip]["packets"] += 1
+            trust_store[ip]["blocked_packets"] += 1
+            logger_db.log_trust_change(
+                ip, old_score, 0, "BLOCKED", "BLOCK", "ZT Gate blocked unknown IP"
+            )
+            if firewall_enforcement_enabled:
+                apply_firewall_block(ip, manual=False)
+        elif layer == "Behavioral":
+            TRUSTED_IPS.add(ip)
+            _init_trust(ip)
+            if trust_store[ip]["score"] == 0 and trust_store[ip]["violations"] == 0:
+                trust_store[ip]["score"] = 100
+                trust_store[ip]["status"] = "TRUSTED"
+            trust_store[ip]["packets"] += int(pkt_count)
+            penalty = {
+                "Port Scan": PENALTY_PORT_SCAN,
+                "SSH Brute Force": PENALTY_SSH_BRUTE,
+                "ICMP Flood": PENALTY_ICMP_FLOOD,
+                "TCP SYN Flood": PENALTY_SYN_FLOOD,
+            }.get(atype, 25)
+            _penalise(ip, penalty, f"Simulated {atype}")
+
+        return add_alert(layer, atype, sig, sid, proto, ip, sp, dp, sev)
+
+
+def clear_session():
+    with _lock:
+        alerts.clear()
+        trust_store.clear()
+        normal_checks.clear()
+        _port_events.clear()
+        _ssh_events.clear()
+        _icmp_events.clear()
+        _syn_events.clear()
+
+
+# ── ENGINE LIFECYCLE ─────────────────────────────────────────
+def get_last_error():
+    return _last_capture_error
+
+
+def start(demo=False, iface=None):
+    global _last_capture_error
     if demo or not REAL_MODE:
         _demo_mode()
-    else:
-        _live_mode()
+        return
+
+    _stop_event.clear()
+    _last_capture_error = None
+    _live_mode(iface if iface is not None else NETWORK_INTERFACE)
 
 
-def _live_mode():
-    print(f"[*] LIVE MODE — capturing on: {NETWORK_INTERFACE or 'auto'}")
+def stop_live():
+    _stop_event.set()
+
+
+def _live_mode(iface):
+    global _last_capture_error
+    print(f"[*] LIVE MODE — capturing on: {iface or 'auto'}")
     try:
-        sniff(iface=NETWORK_INTERFACE, prn=handle_packet, store=False)
+        sniff(
+            iface=iface,
+            prn=handle_packet,
+            store=False,
+            stop_filter=lambda _: _stop_event.is_set(),
+        )
     except Exception as e:
-        print(f"[!] Capture failed: {e} → switching to demo mode")
+        _last_capture_error = str(e)
+        print(f"[!] Capture failed: {e} -> falling back to demo mode")
         _demo_mode()
 
 
 def _demo_mode():
-    """
-    Demo mode — does nothing on startup.
-    Alerts are only generated when the user clicks the simulation buttons
-    in the sidebar (ZT Block, Port Scan, SSH Brute, ICMP Flood).
-    """
-    print("[*] DEMO MODE — waiting for manual simulation input")
+    print("[*] DEMO MODE — ready for simulation or live capture")

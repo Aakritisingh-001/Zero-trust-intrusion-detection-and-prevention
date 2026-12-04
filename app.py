@@ -1,32 +1,38 @@
-# ═══════════════════════════════════════════════════════════════
-#   Zero Trust IDPS  |  app.py
-#   Streamlit Dashboard
-#
-#   Run (demo):  streamlit run app.py
-#   Run (live):  streamlit run app.py -- --live
-# ═══════════════════════════════════════════════════════════════
+"""
+app.py — Zero Trust Intrusion Detection & Prevention System Dashboard
 
-import sys, threading, time, datetime, random
-import streamlit as st
+Run (Demo Mode):  python -m streamlit run app.py
+Run (Live Mode):  python -m streamlit run app.py -- --live
+"""
+
+import datetime
+import random
+import sys
+import threading
+import time
+
 import pandas as pd
+import streamlit as st
+
 import detector
+import logger_db
 
-LIVE_MODE = "--live" in sys.argv
+LIVE_MODE_ARG = "--live" in sys.argv
 
-# ── PAGE CONFIG ─────────────────────────────────────────────
+# ── PAGE CONFIG ──────────────────────────────────────────────
 st.set_page_config(
     page_title="Zero Trust IDPS",
     page_icon=None,
     layout="wide",
 )
 
-# ── CSS ─────────────────────────────────────────────────────
-st.markdown("""
+# ── CSS ──────────────────────────────────────────────────────
+st.markdown(
+    """
 <style>
   #MainMenu, footer, header { visibility: hidden; }
-  .block-container { padding: 1rem 2rem 1rem; }
+  .block-container { padding: 1rem 2rem 1.2rem; }
 
-  /* Sidebar */
   section[data-testid="stSidebar"] > div { background: #0f172a; }
   section[data-testid="stSidebar"] p,
   section[data-testid="stSidebar"] span,
@@ -42,9 +48,8 @@ st.markdown("""
     background: #2563eb; border-color: #2563eb; color: #fff;
   }
 
-  /* Metric values */
   [data-testid="stMetricValue"] {
-    font-size: 2rem !important;
+    font-size: 1.9rem !important;
     font-weight: 800 !important;
     font-family: 'Courier New', monospace !important;
   }
@@ -55,7 +60,6 @@ st.markdown("""
     letter-spacing: 0.05em !important;
   }
 
-  /* Simulate buttons on main page */
   div[data-testid="stHorizontalBlock"] .stButton > button {
     border-radius: 5px;
     font-size: 13px;
@@ -64,403 +68,627 @@ st.markdown("""
     border: 1px solid #334155;
   }
 </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
 
-# ── START ENGINE ONCE ────────────────────────────────────────
+# ── ENGINE STARTUP (ONCE PER SESSION) ────────────────────────
 if "started" not in st.session_state:
-    st.session_state.started    = True
+    st.session_state.started = True
     st.session_state.start_time = datetime.datetime.now()
-    threading.Thread(
-        target=detector.start,
-        kwargs={"demo": not LIVE_MODE},
-        daemon=True
-    ).start()
+    st.session_state.live_enabled = LIVE_MODE_ARG and detector.REAL_MODE
+    st.session_state.selected_iface = detector.get_default_interface()
+    if st.session_state.live_enabled:
+        detector.firewall_enforcement_enabled = detector.is_admin()
+        threading.Thread(
+            target=detector.start,
+            kwargs={"demo": False, "iface": st.session_state.selected_iface},
+            daemon=True,
+        ).start()
+    else:
+        detector.firewall_enforcement_enabled = False
+        detector.start(demo=True)
 
 
-# ── HELPERS ──────────────────────────────────────────────────
 def uptime():
     d = datetime.datetime.now() - st.session_state.start_time
     h, r = divmod(int(d.total_seconds()), 3600)
     m, s = divmod(r, 60)
     return f"{h:02d}:{m:02d}:{s:02d}"
 
-def inject(layer, atype, sig, sid, proto, ip, sp, dp, sev):
-    if layer == "ZT Gate":
-        detector._init_trust(ip)
-        detector.trust_store[ip]["score"]      = 0
-        detector.trust_store[ip]["status"]     = "BLOCKED"
-        detector.trust_store[ip]["violations"] = detector.trust_store[ip].get("violations", 0) + 1
-    elif layer == "Behavioral":
-        detector._init_trust(ip)
-        if detector.trust_store[ip]["score"] == 0:
-            detector.trust_store[ip]["score"]  = 100
-            detector.trust_store[ip]["status"] = "TRUSTED"
-        detector._penalise(ip, {"Port Scan": 40, "SSH Brute Force": 60,
-                                 "ICMP Flood": 30}.get(atype, 20), atype)
-    detector.add_alert(layer, atype, sig, sid, proto, ip, sp, dp, sev)
 
-
-# ═══════════════════════════════════════════════════════════════
-#   SIDEBAR
-# ═══════════════════════════════════════════════════════════════
+# ── SIDEBAR ──────────────────────────────────────────────────
 with st.sidebar:
     st.markdown("## ZT-IDPS")
     st.caption("Zero Trust Intrusion Detection & Prevention System")
     st.divider()
 
-    mode  = "LIVE CAPTURE" if LIVE_MODE else "DEMO MODE"
-    scapy = "Active" if detector.REAL_MODE else "Inactive (install Npcap)"
-    st.markdown(f"**Mode: {mode}**")
-    st.caption(f"Uptime · `{uptime()}`")
-    st.caption(f"Packet Capture · {scapy}")
-    st.caption(f"Interface · `{detector.NETWORK_INTERFACE or 'auto'}`")
+    is_live = st.session_state.get("live_enabled", False) and detector.REAL_MODE
+    admin_ok = detector.is_admin()
+    db_alerts_total, db_trust_total = logger_db.get_db_counts()
+
+    st.markdown(f"**Mode: {'LIVE CAPTURE' if is_live else 'DEMO MODE'}**")
+    st.caption(f"Uptime: `{uptime()}`")
+    st.caption(f"Packet Capture: {'Active (Scapy)' if detector.REAL_MODE else 'Inactive (Demo/Cloud)'}")
+    st.caption(f"Admin Rights: {'Yes' if admin_ok else 'No'}")
+    st.caption(f"SQLite Logs: `{db_alerts_total}` alerts | `{db_trust_total}` policy logs")
+
+    # Interface selector & Live Capture controls
+    iface_options = detector.list_interfaces()
+    iface_labels = [lbl for lbl, _ in iface_options]
+    iface_map = dict(iface_options)
+    if detector.REAL_MODE and iface_labels:
+        chosen_lbl = st.selectbox("Capture Interface", iface_labels, index=0)
+        st.session_state.selected_iface = iface_map[chosen_lbl]
+
+        col_a, col_b = st.columns(2)
+        with col_a:
+            if st.button("Start Live") and not is_live:
+                st.session_state.live_enabled = True
+                threading.Thread(
+                    target=detector.start,
+                    kwargs={"demo": False, "iface": st.session_state.selected_iface},
+                    daemon=True,
+                ).start()
+                st.rerun()
+        with col_b:
+            if st.button("Stop Live") and is_live:
+                detector.stop_live()
+                st.session_state.live_enabled = False
+                st.rerun()
+
+    # Active Firewall Prevention toggle
+    fw_default = detector.firewall_enforcement_enabled
+    fw_toggle = st.checkbox(
+        "Active Windows Firewall Block",
+        value=fw_default,
+        disabled=(not admin_ok),
+        help="Requires Live Mode + Administrator. Actually blocks attacking lab IPs in Windows Firewall.",
+    )
+    detector.firewall_enforcement_enabled = bool(fw_toggle and admin_ok)
+
+    auto_refresh = st.checkbox(
+        "Auto-refresh (2s)",
+        value=is_live,
+        help="Automatically refreshes dashboard every 2 seconds during live capture.",
+    )
+
+    cap_err = detector.get_last_error()
+    if cap_err:
+        st.warning(f"Capture notice: {cap_err}")
+
     st.divider()
 
-    st.markdown("**Zero Trust Architecture**")
-    st.markdown("""
-    <div style='background:#1e293b;border-radius:8px;padding:10px 12px;
-                border-left:3px solid #2563eb;font-size:11px;color:#94a3b8'>
-      <b style='color:#e2e8f0'>Layer 1 — ZT Gate</b><br>
-      Every packet verified.<br>
-      Unknown IP? Blocked immediately.<br><br>
-      <b style='color:#e2e8f0'>Layer 2 — Behavioral</b><br>
-      Trusted IPs still monitored.<br>
-      Bad behaviour causes trust score to drop.
-    </div>
-    """, unsafe_allow_html=True)
+    # Kali VM Live Demo Controls
+    st.markdown("**Kali VM Demo Control**")
+    KALI_IP = "192.168.138.135"
+    kali_trusted = KALI_IP in detector.TRUSTED_IPS
+    if kali_trusted:
+        st.markdown(
+            f"""
+            <div style='background:#14532d;border-radius:6px;padding:8px 10px;
+                        margin-bottom:6px;font-size:11px;color:#86efac'>
+              Kali VM ({KALI_IP}) is TRUSTED<br>
+              <span style='color:#4ade80'>Layer 2 behavioral monitoring active</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        if st.button("Untrust Kali (Layer 1 Demo)"):
+            detector.untrust_ip(KALI_IP, reason="Switched to Layer 1 ZT Gate demo")
+            detector.clear_session()
+            st.rerun()
+    else:
+        st.markdown(
+            f"""
+            <div style='background:#4c1d1d;border-radius:6px;padding:8px 10px;
+                        margin-bottom:6px;font-size:11px;color:#fca5a5'>
+              Kali VM ({KALI_IP}) is UNTRUSTED<br>
+              <span style='color:#f87171'>Layer 1 ZT Gate blocks first packet</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        if st.button("Trust Kali VM (Layer 2 Demo)"):
+            detector.clear_session()
+            detector.trust_ip(KALI_IP, reason="Added Kali VM for Layer 2 insider-threat demo")
+            st.rerun()
+
     st.divider()
 
-    st.markdown("**Policy Engine**")
-    st.markdown("""
-    <div style='background:#1e293b;border-radius:8px;padding:10px 12px;
-                border-left:3px solid #334155;font-size:11px;color:#94a3b8'>
-      <span style='color:#16a34a;font-weight:700'>ALLOW</span>
-      &nbsp;&mdash; Trust score &ge; 70<br>
-      <span style='color:#d97706;font-weight:700'>RESTRICT</span>
-      &nbsp;&mdash; Trust score 30&ndash;69<br>
-      <span style='color:#dc2626;font-weight:700'>BLOCK</span>
-      &nbsp;&mdash; Trust score &lt; 30
-    </div>
-    """, unsafe_allow_html=True)
-    st.divider()
-
-    st.markdown("**Active Detection Rules**")
-    for name, where, rule in [
-        ("Zero Trust Check", "Layer 1", "Unknown IP — BLOCK"),
-        ("Port Scan",        "Layer 2", f">={detector.PORT_SCAN_THRESHOLD} ports/60s"),
-        ("ICMP Flood",       "Layer 2", f">={detector.ICMP_FLOOD_THRESHOLD} pings/60s"),
-        ("SSH Brute Force",  "Layer 2", f">={detector.SSH_BRUTE_THRESHOLD} attempts/60s"),
-    ]:
-        st.markdown(f"""
-        <div style='background:#1e293b;border-radius:6px;padding:7px 10px;
-                    margin-bottom:5px;border-left:3px solid #2563eb'>
-          <div style='display:flex;justify-content:space-between'>
-            <span style='color:#e2e8f0;font-size:12px;font-weight:600'>{name}</span>
-            <span style='font-size:9px;background:#14532d;color:#86efac;
-                         padding:1px 6px;border-radius:8px'>{where}</span>
-          </div>
-          <div style='color:#64748b;font-size:10px;margin-top:2px'>{rule}</div>
+    st.markdown("**Two-Layer Zero Trust Rules**")
+    st.markdown(
+        f"""
+        <div style='background:#1e293b;border-radius:8px;padding:10px 12px;
+                    border-left:3px solid #2563eb;font-size:11px;color:#94a3b8'>
+          <b style='color:#e2e8f0'>Layer 1 — ZT Gate</b><br>
+          Unknown IP &rarr; Score 0 &rarr; BLOCK<br><br>
+          <b style='color:#e2e8f0'>Layer 2 — Behavioral (60s window)</b><br>
+          Port Scan: &ge;{detector.PORT_SCAN_THRESHOLD} ports (-40)<br>
+          SSH Brute: &ge;{detector.SSH_BRUTE_THRESHOLD} hits on :22 (-60)<br>
+          ICMP Flood: &ge;{detector.ICMP_FLOOD_THRESHOLD} pings (-{detector.PENALTY_ICMP_FLOOD})<br>
+          SYN Flood: &ge;{detector.SYN_FLOOD_THRESHOLD} SYNs (-{detector.PENALTY_SYN_FLOOD})<br><br>
+          <span style='color:#16a34a;font-weight:700'>ALLOW</span> &ge; 70 &nbsp;|&nbsp;
+          <span style='color:#d97706;font-weight:700'>RESTRICT</span> 30&ndash;69 &nbsp;|&nbsp;
+          <span style='color:#dc2626;font-weight:700'>BLOCK</span> &lt; 30
         </div>
-        """, unsafe_allow_html=True)
+        """,
+        unsafe_allow_html=True,
+    )
 
 
-# ═══════════════════════════════════════════════════════════════
-#   MAIN DASHBOARD
-# ═══════════════════════════════════════════════════════════════
-
-# ── HEADER ──────────────────────────────────────────────────
-st.markdown("""
+# ── HEADER ───────────────────────────────────────────────────
+fw_badge = (
+    "<span style='color:#22c55e;font-weight:700'>OS Firewall Block: ON</span>"
+    if detector.firewall_enforcement_enabled
+    else "<span style='color:#94a3b8'>Policy Quarantine Mode</span>"
+)
+st.markdown(
+    f"""
 <div style='background:linear-gradient(135deg,#0f172a,#1e293b);
             border-radius:10px;padding:14px 22px;margin-bottom:14px;
             border-left:4px solid #2563eb'>
   <div style='font-size:20px;font-weight:800;color:#f1f5f9;letter-spacing:-0.3px'>
     Zero Trust Intrusion Detection &amp; Prevention System
   </div>
-  <div style='font-size:11.5px;color:#64748b;margin-top:3px'>
+  <div style='font-size:11.5px;color:#94a3b8;margin-top:3px'>
     <span style='color:#3b82f6;font-weight:600'>Core Principle:</span>
-    Never Trust, Always Verify &mdash; every packet verified, every connection questioned
-    &nbsp;&bull;&nbsp; Two-Layer Architecture: ZT Gate &rarr; Behavioral Analysis
-    &nbsp;&bull;&nbsp; Policy Engine: Allow / Restrict / Block
+    Never Trust, Always Verify &mdash; Layer 1 ZT Gate &rarr; Layer 2 Behavioral Analysis &rarr; Allow / Restrict / Block
+    &nbsp;|&nbsp; {fw_badge}
   </div>
 </div>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
-# ── READ DATA ────────────────────────────────────────────────
-all_alerts = detector.alerts
-total      = len(all_alerts)
+# ── METRIC CARDS ─────────────────────────────────────────────
+all_alerts = list(detector.alerts)
+total = len(all_alerts)
 zt_blocked = sum(1 for a in all_alerts if a["Layer"] == "ZT Gate")
 behavioral = sum(1 for a in all_alerts if a["Layer"] == "Behavioral")
-critical   = sum(1 for a in all_alerts if a["Severity"] == "CRITICAL")
-unique_ips = len(set(a["Source IP"] for a in all_alerts))
-blocked_c  = sum(1 for a in all_alerts if a["Action"] == "BLOCK")
+blocked_c = sum(1 for a in all_alerts if a["Action"] == "BLOCK")
 restrict_c = sum(1 for a in all_alerts if a["Action"] == "RESTRICT")
+fw_count = len(detector.firewall_blocked)
 
-# ── METRIC CARDS ────────────────────────────────────────────
 c1, c2, c3, c4, c5, c6 = st.columns(6)
-c1.metric("Total Alerts",       total,      "All events")
-c2.metric("ZT Gate (L1)",       zt_blocked, "Layer 1 stops")
-c3.metric("Behavioral (L2)",    behavioral, "Layer 2 detections")
-c4.metric("Critical",           critical,   "Immediate action")
-c5.metric("Blocked",            blocked_c,  "Action: BLOCK")
-c6.metric("Restricted",         restrict_c, "Action: RESTRICT")
-
-st.markdown("<div style='height:6px'></div>", unsafe_allow_html=True)
-
-# ── SIMULATE ATTACK BUTTONS ──────────────────────────────────
-st.markdown("""
-<div style='font-size:12px;font-weight:700;color:#64748b;
-            text-transform:uppercase;letter-spacing:0.06em;margin-bottom:6px'>
-  Simulate Attack
-</div>
-""", unsafe_allow_html=True)
-
-b1, b2, b3, b4, b5 = st.columns(5)
-with b1:
-    if st.button("ZT Block", use_container_width=True):
-        inject("ZT Gate", "Zero Trust Violation",
-               "ZT-POLICY: Unknown source — not in trusted whitelist",
-               "SID:9001", "IP", "192.168.56.105", "—", "—", "MEDIUM")
-        st.rerun()
-with b2:
-    if st.button("Port Scan", use_container_width=True):
-        n = random.randint(11, 28)
-        inject("Behavioral", "Port Scan",
-               f"ET SCAN: {n} ports probed — Nmap sweep",
-               "SID:2001219", "TCP", "192.168.56.101",
-               str(random.randint(40000, 65535)), "*", "HIGH")
-        st.rerun()
-with b3:
-    if st.button("SSH Brute Force", use_container_width=True):
-        n = random.randint(5, 18)
-        inject("Behavioral", "SSH Brute Force",
-               f"ET BRUTE: {n} SSH attempts — credential attack",
-               "SID:2001220", "TCP", "192.168.56.102",
-               str(random.randint(40000, 65535)), "22", "CRITICAL")
-        st.rerun()
-with b4:
-    if st.button("ICMP Flood", use_container_width=True):
-        n = random.randint(20, 80)
-        inject("Behavioral", "ICMP Flood",
-               f"ET DOS: {n} ICMP pkts/60s — ping flood",
-               "SID:2100366", "ICMP", "192.168.56.101", "—", "—", "HIGH")
-        st.rerun()
-with b5:
-    if st.button("Clear All", use_container_width=True):
-        detector.alerts.clear()
-        detector.trust_store.clear()
-        st.rerun()
-
-st.markdown("<div style='height:10px'></div>", unsafe_allow_html=True)
-
-# ── TRUST STORE + DETECTION BREAKDOWN ───────────────────────
-col_trust, col_break = st.columns([3, 2])
-
-with col_trust:
-    st.markdown("""
-    <div style='font-size:14px;font-weight:700;color:#e2e8f0;margin-bottom:2px'>
-      Trust Store &mdash; IP Verification Status
-    </div>
-    <div style='font-size:11px;color:#64748b;margin-bottom:8px'>
-      Every source IP is tracked. Trust score drops on suspicious behaviour.
-      Score drives the policy decision: Allow / Restrict / Block.
-    </div>
-    """, unsafe_allow_html=True)
-
-    ts = detector.trust_store
-    if ts:
-        rows = []
-        for ip, info in ts.items():
-            score  = info.get("score", 0)
-            status = info.get("status", "BLOCKED")
-            rows.append({
-                "IP Address":   ip,
-                "Trust Score":  score,
-                "Status":       status,
-                "Violations":   info.get("violations", 0),
-                "Packets Seen": info.get("packets", 0),
-                "First Seen":   info.get("first_seen", "—"),
-            })
-        df_trust = pd.DataFrame(rows).sort_values("Trust Score")
-
-        def colour_status(val):
-            if val == "TRUSTED":    return "color:#16a34a; font-weight:bold"
-            if val == "SUSPICIOUS": return "color:#d97706; font-weight:bold"
-            if val == "BLOCKED":    return "color:#dc2626; font-weight:bold"
-            return ""
-
-        def colour_score(val):
-            if isinstance(val, int):
-                if val >= 70: return "color:#16a34a; font-weight:bold"
-                if val >= 30: return "color:#d97706; font-weight:bold"
-                return "color:#dc2626; font-weight:bold"
-            return ""
-
-        styled_trust = df_trust.style \
-            .map(colour_status, subset=["Status"]) \
-            .map(colour_score,  subset=["Trust Score"])
-
-        st.dataframe(
-            styled_trust,
-            hide_index=True,
-            width="stretch",
-            column_config={
-                "IP Address":   st.column_config.TextColumn("IP Address",   width="medium"),
-                "Trust Score":  st.column_config.NumberColumn("Score /100", width="small"),
-                "Status":       st.column_config.TextColumn("Status",       width="small"),
-                "Violations":   st.column_config.NumberColumn("Violations", width="small"),
-                "Packets Seen": st.column_config.NumberColumn("Packets",    width="small"),
-                "First Seen":   st.column_config.TextColumn("First Seen",   width="small"),
-            }
-        )
-    else:
-        st.markdown("""
-        <div style='background:#1e293b;border-radius:8px;padding:20px;
-                    text-align:center;color:#475569;font-size:13px;border:1px solid #334155'>
-          No IPs tracked yet.<br>
-          <span style='font-size:11px'>Click a Simulate Attack button above to begin.</span>
-        </div>
-        """, unsafe_allow_html=True)
-
-with col_break:
-    st.markdown("""
-    <div style='font-size:14px;font-weight:700;color:#e2e8f0;margin-bottom:2px'>
-      Detection Breakdown
-    </div>
-    <div style='font-size:11px;color:#64748b;margin-bottom:8px'>
-      Alert count by attack type. Layer 1 = Zero Trust Gate. Layer 2 = Behavioral Engine.
-    </div>
-    """, unsafe_allow_html=True)
-
-    scan_c  = sum(1 for a in all_alerts if "Port Scan"  in a["Type"])
-    flood_c = sum(1 for a in all_alerts if "ICMP"       in a["Type"])
-    brute_c = sum(1 for a in all_alerts if "SSH"        in a["Type"])
-    zt_c    = sum(1 for a in all_alerts if "Zero Trust" in a["Type"])
-    max_c   = max(zt_c, brute_c, scan_c, flood_c, 1)
-
-    for label, count, layer_tag, bar_color, text_color in [
-        ("ZT Gate Violation", zt_c,    "L1",  "#2563eb", "#60a5fa"),
-        ("SSH Brute Force",   brute_c, "L2",  "#dc2626", "#fca5a5"),
-        ("Port Scan",         scan_c,  "L2",  "#ea580c", "#fdba74"),
-        ("ICMP Flood",        flood_c, "L2",  "#16a34a", "#86efac"),
-    ]:
-        fill_pct = int((count / max_c) * 100) if max_c > 0 else 0
-        st.markdown(f"""
-        <div style='background:#0f172a;border:1px solid #1e293b;border-radius:8px;
-                    padding:11px 14px;margin-bottom:7px'>
-          <div style='display:flex;justify-content:space-between;
-                      align-items:center;margin-bottom:6px'>
-            <div>
-              <span style='color:#e2e8f0;font-size:13px;font-weight:600'>{label}</span>
-              <span style='margin-left:8px;font-size:9px;font-weight:700;
-                           background:#1e293b;color:#94a3b8;padding:2px 7px;
-                           border-radius:10px;letter-spacing:0.05em'>{layer_tag}</span>
-            </div>
-            <span style='color:{text_color};font-size:22px;font-weight:800;
-                         font-family:"Courier New",monospace'>{count}</span>
-          </div>
-          <div style='background:#1e293b;border-radius:4px;height:6px'>
-            <div style='background:{bar_color};width:{fill_pct}%;height:6px;
-                        border-radius:4px'></div>
-          </div>
-        </div>
-        """, unsafe_allow_html=True)
-
-    # Policy summary row
-    st.markdown(f"""
-    <div style='background:#0f172a;border:1px solid #1e293b;border-radius:8px;
-                padding:11px 14px;margin-top:4px'>
-      <div style='font-size:11px;font-weight:700;color:#64748b;
-                  text-transform:uppercase;letter-spacing:0.05em;margin-bottom:8px'>
-        Policy Decisions
-      </div>
-      <div style='display:flex;gap:6px'>
-        <div style='flex:1;background:#1e293b;border-radius:6px;padding:8px;text-align:center'>
-          <div style='color:#16a34a;font-size:18px;font-weight:800;font-family:monospace'>
-            {sum(1 for a in all_alerts if a["Action"]=="ALLOW")}
-          </div>
-          <div style='color:#64748b;font-size:10px;font-weight:600;margin-top:2px'>ALLOW</div>
-        </div>
-        <div style='flex:1;background:#1e293b;border-radius:6px;padding:8px;text-align:center'>
-          <div style='color:#d97706;font-size:18px;font-weight:800;font-family:monospace'>
-            {sum(1 for a in all_alerts if a["Action"]=="RESTRICT")}
-          </div>
-          <div style='color:#64748b;font-size:10px;font-weight:600;margin-top:2px'>RESTRICT</div>
-        </div>
-        <div style='flex:1;background:#1e293b;border-radius:6px;padding:8px;text-align:center'>
-          <div style='color:#dc2626;font-size:18px;font-weight:800;font-family:monospace'>
-            {sum(1 for a in all_alerts if a["Action"]=="BLOCK")}
-          </div>
-          <div style='color:#64748b;font-size:10px;font-weight:600;margin-top:2px'>BLOCK</div>
-        </div>
-      </div>
-    </div>
-    """, unsafe_allow_html=True)
+c1.metric("Total Alerts", total, "All events")
+c2.metric("L1 Blocked", zt_blocked, "ZT Gate")
+c3.metric("L2 Alerts", behavioral, "60s window")
+c4.metric("Policy Block", blocked_c, "Score < 30")
+c5.metric("Restricted", restrict_c, "Score 30-69")
+c6.metric("OS Blocked", fw_count, "Firewall")
 
 st.markdown("<div style='height:4px'></div>", unsafe_allow_html=True)
-st.divider()
 
-# ── ALERT TABLE ─────────────────────────────────────────────
-st.markdown(f"""
-<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:6px'>
-  <div style='font-size:14px;font-weight:700;color:#e2e8f0'>Live Alert Log</div>
-  <div style='font-size:11px;color:#475569;background:#1e293b;padding:3px 10px;
-              border-radius:10px;border:1px solid #334155'>{total} events</div>
-</div>
-""", unsafe_allow_html=True)
+# ── 3 PURPOSE-BUILT TABS ─────────────────────────────────────
+tab_live, tab_firewall, tab_audit = st.tabs([
+    "Live Monitor",
+    "Firewall & Access Control",
+    "Audit Logs (SQLite)",
+])
 
-if all_alerts:
-    df = pd.DataFrame(list(reversed(all_alerts)))
 
-    def style_row(row):
-        colours = {
-            "CRITICAL": "background-color:#fff0f0; color:#7f1d1d",
-            "HIGH":     "background-color:#fff7ed; color:#7c2d12",
-            "MEDIUM":   "background-color:#fefce8; color:#713f12",
-        }
-        c = colours.get(row["Severity"], "background-color:#f8fafc; color:#334155")
-        return [c] * len(row)
-
-    def colour_action(val):
-        if val == "ALLOW":    return "color:#16a34a; font-weight:700"
-        if val == "RESTRICT": return "color:#d97706; font-weight:700"
-        if val == "BLOCK":    return "color:#dc2626; font-weight:700"
-        return ""
-
-    styled_df = df.style \
-        .apply(style_row, axis=1) \
-        .map(colour_action, subset=["Action"])
-
-    st.dataframe(
-        styled_df,
-        hide_index=True,
-        width="stretch",
-        column_config={
-            "Time":      st.column_config.TextColumn("Time",      width="small"),
-            "Layer":     st.column_config.TextColumn("Layer",     width="small"),
-            "Type":      st.column_config.TextColumn("Attack",    width="medium"),
-            "Signature": st.column_config.TextColumn("Signature", width="large"),
-            "SID":       st.column_config.TextColumn("SID",       width="small"),
-            "Protocol":  st.column_config.TextColumn("Proto",     width="small"),
-            "Source IP": st.column_config.TextColumn("Source IP", width="medium"),
-            "Src Port":  st.column_config.TextColumn("Src Port",  width="small"),
-            "Dst Port":  st.column_config.TextColumn("Dst Port",  width="small"),
-            "Severity":  st.column_config.TextColumn("Severity",  width="small"),
-            "Action":    st.column_config.TextColumn("Action",    width="small"),
-            "Reason":    st.column_config.TextColumn("Reason — Why Flagged", width="large"),
-        }
+# ═════════════════════════════════════════════════════════════
+#   TAB 1: LIVE MONITOR
+# ═════════════════════════════════════════════════════════════
+with tab_live:
+    st.markdown(
+        """
+        <div style='font-size:12px;font-weight:700;color:#64748b;
+                    text-transform:uppercase;letter-spacing:0.06em;margin-bottom:6px'>
+          Simulate Traffic &amp; Attacks
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
-else:
-    st.markdown("""
-    <div style='background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;
-                padding:28px;text-align:center;color:#94a3b8;font-size:13px'>
-      System is monitoring. No alerts yet.<br>
-      <span style='font-size:11px'>
-        Use the Simulate Attack buttons above to generate alerts.
-      </span>
-    </div>
-    """, unsafe_allow_html=True)
+
+    b1, b2, b3, b4, b5, b6, b7 = st.columns(7)
+    with b1:
+        if st.button("ZT Block", width="stretch"):
+            detector.simulate_event(
+                "ZT Gate", "Zero Trust Violation",
+                "ZT-POLICY: Unknown source — not in trusted whitelist",
+                "SID:9001", "IP", "192.168.56.105", "—", "—", "MEDIUM",
+            )
+            st.rerun()
+    with b2:
+        if st.button("Normal Flow", width="stretch"):
+            res = detector.simulate_normal_traffic("192.168.56.10")
+            st.session_state["last_normal_check"] = res
+            st.rerun()
+    with b3:
+        if st.button("Port Scan", width="stretch"):
+            n = random.randint(12, 28)
+            detector.simulate_event(
+                "Behavioral", "Port Scan",
+                f"ET SCAN: {n} unique ports probed in 60s — Nmap sweep",
+                "SID:2001219", "TCP", "192.168.56.101",
+                str(random.randint(40000, 65535)), "*", "HIGH", pkt_count=n,
+            )
+            st.rerun()
+    with b4:
+        if st.button("SSH Brute", width="stretch"):
+            n = random.randint(6, 18)
+            detector.simulate_event(
+                "Behavioral", "SSH Brute Force",
+                f"ET BRUTE: {n} SSH attempts in 60s — credential attack",
+                "SID:2001220", "TCP", "192.168.56.102",
+                str(random.randint(40000, 65535)), "22", "CRITICAL", pkt_count=n,
+            )
+            st.rerun()
+    with b5:
+        if st.button("ICMP Flood", width="stretch"):
+            n = random.randint(25, 80)
+            detector.simulate_event(
+                "Behavioral", "ICMP Flood",
+                f"ET DOS: {n} ICMP packets in 60s — ping flood",
+                "SID:2100366", "ICMP", "192.168.56.101", "—", "—", "HIGH", pkt_count=n,
+            )
+            st.rerun()
+    with b6:
+        if st.button("SYN Flood", width="stretch"):
+            n = random.randint(32, 95)
+            detector.simulate_event(
+                "Behavioral", "TCP SYN Flood",
+                f"ET DOS: {n} TCP SYN packets to :80 in 60s — SYN flood",
+                "SID:2100498", "TCP", "192.168.56.103",
+                str(random.randint(40000, 65535)), "80", "HIGH", pkt_count=n,
+            )
+            st.rerun()
+    with b7:
+        if st.button("Clear", width="stretch"):
+            detector.clear_session()
+            st.session_state.pop("last_normal_check", None)
+            st.rerun()
+
+    if "last_normal_check" in st.session_state:
+        nc = st.session_state["last_normal_check"]
+        st.success(
+            f"Normal Flow ({nc['Source IP']}) — Score: {nc['Trust Score']}/100 | Action: {nc['Action']}"
+        )
+
+    st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
+
+    col_trust, col_break = st.columns([3, 2])
+
+    with col_trust:
+        st.markdown(
+            """
+            <div style='font-size:15px;font-weight:700;color:#0f172a;margin-bottom:6px'>
+              Trust Store
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        ts = dict(detector.trust_store)
+        if ts:
+            rows = []
+            for ip, info in ts.items():
+                fw_state = "OS Blocked" if ip in detector.firewall_blocked else "—"
+                rows.append({
+                    "IP Address": ip,
+                    "Score": info.get("score", 0),
+                    "Status": info.get("status", "BLOCKED"),
+                    "Policy": detector._policy_action(ip),
+                    "Firewall": fw_state,
+                    "Viol.": info.get("violations", 0),
+                    "Pkts": info.get("packets", 0),
+                    "First Seen": info.get("first_seen", "—"),
+                })
+            df_trust = pd.DataFrame(rows).sort_values("Score")
+
+            def colour_status(val):
+                if val in ("TRUSTED", "ALLOW"):
+                    return "color:#16a34a; font-weight:bold"
+                if val in ("SUSPICIOUS", "RESTRICT"):
+                    return "color:#d97706; font-weight:bold"
+                if val in ("BLOCKED", "BLOCK", "OS Blocked"):
+                    return "color:#dc2626; font-weight:bold"
+                return ""
+
+            def colour_score(val):
+                if isinstance(val, int):
+                    if val >= 70:
+                        return "color:#16a34a; font-weight:bold"
+                    if val >= 30:
+                        return "color:#d97706; font-weight:bold"
+                    return "color:#dc2626; font-weight:bold"
+                return ""
+
+            styled_trust = (
+                df_trust.style
+                .map(colour_status, subset=["Status", "Policy", "Firewall"])
+                .map(colour_score, subset=["Score"])
+            )
+            st.dataframe(
+                styled_trust,
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "IP Address": st.column_config.TextColumn("IP Address", width="medium"),
+                    "Score": st.column_config.NumberColumn("Score", width="small"),
+                    "Status": st.column_config.TextColumn("Status", width="medium"),
+                    "Policy": st.column_config.TextColumn("Policy", width="small"),
+                    "Firewall": st.column_config.TextColumn("Firewall", width="small"),
+                    "Viol.": st.column_config.NumberColumn("Viol.", width="small"),
+                    "Pkts": st.column_config.NumberColumn("Pkts", width="small"),
+                    "First Seen": st.column_config.TextColumn("First Seen", width="small"),
+                },
+            )
+        else:
+            st.markdown(
+                """
+                <div style='background:#0f172a;border:1px solid #1e293b;border-radius:8px;
+                            padding:20px;text-align:center;color:#64748b;font-size:13px'>
+                  No IPs tracked yet.
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+    with col_break:
+        st.markdown(
+            """
+            <div style='font-size:15px;font-weight:700;color:#0f172a;margin-bottom:6px'>
+              Detection Breakdown
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        scan_c = sum(1 for a in all_alerts if "Port Scan" in a["Type"])
+        flood_c = sum(1 for a in all_alerts if "ICMP" in a["Type"])
+        syn_c = sum(1 for a in all_alerts if "SYN Flood" in a["Type"])
+        brute_c = sum(1 for a in all_alerts if "SSH" in a["Type"])
+        zt_c = sum(1 for a in all_alerts if "Zero Trust" in a["Type"])
+        max_c = max(zt_c, brute_c, scan_c, flood_c, syn_c, 1)
+
+        for label, count, layer_tag, bar_color, text_color in [
+            ("ZT Gate Violation", zt_c, "L1", "#2563eb", "#60a5fa"),
+            ("SSH Brute Force", brute_c, "L2", "#dc2626", "#fca5a5"),
+            ("Port Scan", scan_c, "L2", "#ea580c", "#fdba74"),
+            ("ICMP Flood", flood_c, "L2", "#16a34a", "#86efac"),
+            ("TCP SYN Flood", syn_c, "L2", "#9333ea", "#d8b4fe"),
+        ]:
+            fill_pct = int((count / max_c) * 100) if max_c > 0 else 0
+            st.markdown(
+                f"""
+                <div style='background:#0f172a;border:1px solid #1e293b;border-radius:8px;
+                            padding:10px 14px;margin-bottom:6px'>
+                  <div style='display:flex;justify-content:space-between;
+                              align-items:center;margin-bottom:5px'>
+                    <div>
+                      <span style='color:#e2e8f0;font-size:13px;font-weight:600'>{label}</span>
+                      <span style='margin-left:8px;font-size:9px;font-weight:700;
+                                   background:#1e293b;color:#94a3b8;padding:2px 7px;
+                                   border-radius:10px'>{layer_tag}</span>
+                    </div>
+                    <span style='color:{text_color};font-size:20px;font-weight:800;
+                                 font-family:"Courier New",monospace'>{count}</span>
+                  </div>
+                  <div style='background:#1e293b;border-radius:4px;height:6px'>
+                    <div style='background:{bar_color};width:{fill_pct}%;height:6px;border-radius:4px'></div>
+                  </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+        allow_c = len(detector.normal_checks) + sum(1 for a in all_alerts if a["Action"] == "ALLOW")
+        st.markdown(
+            f"""
+            <div style='background:#0f172a;border:1px solid #1e293b;border-radius:8px;
+                        padding:10px 14px;margin-top:4px'>
+              <div style='font-size:11px;font-weight:700;color:#64748b;
+                          text-transform:uppercase;letter-spacing:0.05em;margin-bottom:6px'>
+                Policy Decisions
+              </div>
+              <div style='display:flex;gap:6px'>
+                <div style='flex:1;background:#1e293b;border-radius:6px;padding:7px;text-align:center'>
+                  <div style='color:#16a34a;font-size:18px;font-weight:800;font-family:monospace'>{allow_c}</div>
+                  <div style='color:#64748b;font-size:10px;font-weight:600'>ALLOW</div>
+                </div>
+                <div style='flex:1;background:#1e293b;border-radius:6px;padding:7px;text-align:center'>
+                  <div style='color:#d97706;font-size:18px;font-weight:800;font-family:monospace'>{restrict_c}</div>
+                  <div style='color:#64748b;font-size:10px;font-weight:600'>RESTRICT</div>
+                </div>
+                <div style='flex:1;background:#1e293b;border-radius:6px;padding:7px;text-align:center'>
+                  <div style='color:#dc2626;font-size:18px;font-weight:800;font-family:monospace'>{blocked_c}</div>
+                  <div style='color:#64748b;font-size:10px;font-weight:600'>BLOCK</div>
+                </div>
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    st.divider()
+
+    st.markdown(
+        f"""
+        <div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:6px'>
+          <div style='font-size:15px;font-weight:700;color:#0f172a'>Live Alert Log</div>
+          <div style='font-size:11px;color:#e2e8f0;background:#1e293b;padding:3px 10px;
+                      border-radius:10px;border:1px solid #334155'>{total} events</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if all_alerts:
+        df_alerts = pd.DataFrame(list(reversed(all_alerts)))
+
+        def style_row(row):
+            colours = {
+                "CRITICAL": "background-color:#fff0f0; color:#7f1d1d",
+                "HIGH": "background-color:#fff7ed; color:#7c2d12",
+                "MEDIUM": "background-color:#fefce8; color:#713f12",
+            }
+            c = colours.get(row["Severity"], "background-color:#f8fafc; color:#334155")
+            return [c] * len(row)
+
+        def colour_action(val):
+            if val == "ALLOW":
+                return "color:#16a34a; font-weight:700"
+            if val == "RESTRICT":
+                return "color:#d97706; font-weight:700"
+            if val == "BLOCK":
+                return "color:#dc2626; font-weight:700"
+            return ""
+
+        styled_df = df_alerts.style.apply(style_row, axis=1).map(colour_action, subset=["Action"])
+        st.dataframe(styled_df, hide_index=True, width="stretch")
+    else:
+        st.markdown(
+            """
+            <div style='background:#0f172a;border:1px solid #1e293b;border-radius:8px;
+                        padding:20px;text-align:center;color:#64748b;font-size:13px'>
+              Monitoring active. No alerts yet.
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+
+# ═════════════════════════════════════════════════════════════
+#   TAB 2: FIREWALL & ACCESS CONTROL (BLOCK / UNBLOCK / ALLOW)
+# ═════════════════════════════════════════════════════════════
+with tab_firewall:
+    fw_mode_txt = "Active (Windows Firewall)" if detector.firewall_enforcement_enabled else "Policy Quarantine"
+    st.markdown(f"### Firewall & Access Control &nbsp; `{fw_mode_txt}`")
+
+    col_ctrl, col_wl = st.columns(2)
+
+    with col_ctrl:
+        st.markdown("#### Blocked & Restricted IPs (Unblock / Block)")
+        seen_ips = sorted(detector.trust_store.keys())
+        if seen_ips:
+            selected_ip = st.selectbox("Select Seen IP Address", seen_ips)
+            info = detector.trust_store[selected_ip]
+            cur_policy = detector._policy_action(selected_ip)
+            os_fw_state = "Active in Windows Firewall" if selected_ip in detector.firewall_blocked else "Not in OS Firewall"
+
+            st.markdown(
+                f"""
+                <div style='background:#0f172a;border:1px solid #1e293b;border-radius:8px;
+                            padding:12px 14px;margin-bottom:10px;font-size:13px;color:#e2e8f0'>
+                  <b>IP:</b> {selected_ip} &nbsp;|&nbsp;
+                  <b>Trust Score:</b> {info['score']}/100 &nbsp;|&nbsp;
+                  <b>Policy:</b> {cur_policy}<br>
+                  <span style='font-size:11px;color:#94a3b8'>Firewall Status: {os_fw_state}</span>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            a1, a2 = st.columns(2)
+            with a1:
+                if st.button("Unblock & Allow", width="stretch"):
+                    detector.trust_ip(selected_ip, reason="Unblocked and allowed via Access Control tab")
+                    st.success(f"{selected_ip} is now UNBLOCKED and ALLOWED (Score 100).")
+                    st.rerun()
+            with a2:
+                if st.button("Block IP Now", width="stretch"):
+                    ok, msg = detector.quarantine_ip(
+                        selected_ip,
+                        enforce_os_fw=detector.firewall_enforcement_enabled,
+                        reason="Manually blocked via Access Control tab",
+                    )
+                    if ok:
+                        st.warning(msg)
+                    else:
+                        st.error(msg)
+                    st.rerun()
+        else:
+            st.info("No IPs seen yet.")
+
+        st.markdown("**Active Windows Firewall Rules**")
+        if detector.firewall_blocked:
+            fw_rows = [
+                {"Blocked IP": ip, "Rule Name": f"{detector.RULE_PREFIX}{ip}"}
+                for ip in sorted(detector.firewall_blocked)
+            ]
+            st.dataframe(pd.DataFrame(fw_rows), hide_index=True, width="stretch")
+            if st.button("Clean All Firewall Rules"):
+                detector.clear_all_firewall_rules()
+                st.success("All firewall rules removed.")
+                st.rerun()
+        else:
+            st.caption("None active.")
+
+    with col_wl:
+        st.markdown("#### Layer 1 Trusted Whitelist (`TRUSTED_IPS`)")
+        new_ip = st.text_input("Allow New IP Address", placeholder="e.g. 192.168.138.135")
+        if st.button("Add IP to Whitelist"):
+            if new_ip.strip():
+                detector.trust_ip(new_ip.strip(), reason="Whitelisted via Access Control tab")
+                st.success(f"Added {new_ip.strip()} to trusted whitelist (Score 100 / ALLOW).")
+                st.rerun()
+
+        st.markdown("**Whitelisted Devices:**")
+        wl_rows = []
+        for ip in sorted(detector.TRUSTED_IPS):
+            role = "Host Infrastructure (Protected)" if ip in detector.PROTECTED_SELF_IPS else "Trusted Device"
+            wl_rows.append({"IP Address": ip, "Role": role})
+        st.dataframe(pd.DataFrame(wl_rows), hide_index=True, width="stretch")
+
+
+# ═════════════════════════════════════════════════════════════
+#   TAB 3: AUDIT LOGS (SQLITE + LOG FILE)
+# ═════════════════════════════════════════════════════════════
+with tab_audit:
+    st.markdown("### Audit Logs (`logs/zt_idps.db` & `logs/zt_idps.log`)")
+
+    f1, f2, f3, f4 = st.columns([1, 1, 2, 1])
+    with f1:
+        sev_filter = st.selectbox("Filter Severity", ["ALL", "CRITICAL", "HIGH", "MEDIUM"])
+    with f2:
+        act_filter = st.selectbox("Filter Action", ["ALL", "ALLOW", "RESTRICT", "BLOCK"])
+    with f3:
+        ip_filter = st.text_input("Filter Source IP", placeholder="e.g. 192.168.138.135")
+    with f4:
+        st.markdown("<div style='height:26px'></div>", unsafe_allow_html=True)
+        csv_data = logger_db.export_alerts_csv()
+        st.download_button(
+            "Download CSV",
+            data=csv_data or "No logs available\n",
+            file_name=f"zt_idps_audit_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+            mime="text/csv",
+            width="stretch",
+            disabled=(not bool(csv_data)),
+        )
+
+    persisted_alerts = logger_db.get_recent_alerts(
+        limit=300, severity=sev_filter, action=act_filter, src_ip=ip_filter
+    )
+    if persisted_alerts:
+        st.dataframe(pd.DataFrame(persisted_alerts), hide_index=True, width="stretch")
+    else:
+        st.info("No matching alerts stored in SQLite yet.")
+
+    col_th, col_raw = st.columns(2)
+    with col_th:
+        st.markdown("#### Policy & Trust Score History")
+        th = logger_db.get_trust_history(limit=100)
+        if th:
+            st.dataframe(pd.DataFrame(th), hide_index=True, width="stretch")
+        else:
+            st.info("No policy or trust score events recorded yet.")
+
+    with col_raw:
+        st.markdown("#### Security Log Tail (`logs/zt_idps.log`)")
+        raw_log = logger_db.read_raw_log(tail=30)
+        st.code(raw_log or "[log file is currently empty]", language="text")
+
+    if st.button("Reset Persistent Database & Log File"):
+        logger_db.clear_all_logs()
+        st.success("SQLite tables and zt_idps.log cleared.")
+        st.rerun()
+
 
 # ── AUTO REFRESH ─────────────────────────────────────────────
-time.sleep(2)
-st.rerun()
+if auto_refresh:
+    time.sleep(2)
+    st.rerun()
