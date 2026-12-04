@@ -2,6 +2,9 @@
 
 > **Core Principle:** *"Never Trust, Always Verify"* — Two-layer Zero Trust network security combining continuous per-packet identity verification, 60-second sliding-window behavioral detection, dynamic trust scoring (`ALLOW` / `RESTRICT` / `BLOCK`), active Windows Firewall blocking with 1-click unblock/allow, and persistent SQLite audit logging.
 
+- **Live Deployed App:** https://zero-trust-intrusion-detection-and-prevention-cmv5yvbpbn64joyy.streamlit.app/
+- **GitHub Repository:** https://github.com/Aakritisingh-001/Zero-trust-intrusion-detection-and-prevention
+
 ---
 
 ## Project Architecture
@@ -41,19 +44,19 @@
 
 1. **Clone the repository**
    ```powershell
-   git clone <your-repo-url>
-   cd "Zero trust IDPS"
+   git clone https://github.com/Aakritisingh-001/Zero-trust-intrusion-detection-and-prevention.git
+   cd Zero-trust-intrusion-detection-and-prevention
    ```
 2. **Install dependencies**
    ```powershell
-   pip install -r requirements.txt
+   python -m pip install -r requirements.txt
    ```
 3. **Demo & Simulation Mode (Offline / Cloud)**
    - Double-click `START_DEMO.bat` or run:
      ```powershell
      python -m streamlit run app.py
      ```
-4. **Live Packet Capture & Firewall Prevention Mode (Kali VM Demo)**
+4. **Live Packet Capture & Firewall Prevention Mode (Kali VM / LAN Demo)**
    - Install **Npcap** (`https://npcap.com`) with *WinPcap API-compatible Mode* enabled.
    - Double-click `START_LIVE.bat` (auto-requests Administrator access) or run as Administrator:
      ```powershell
@@ -66,12 +69,12 @@
 
 ```bash
 # 1. Layer 1 (ZT Gate + Active Firewall Block) — Kali untrusted by default
-ping <windows-vmnet8-ip>
+ping <windows-target-ip>
 
 # 2. Switch to "Firewall & Access Control" tab and click "Unblock & Allow"
 #    (or click "Trust Kali VM (Layer 2 Demo)" in the sidebar), then run:
-nmap -p 1-100 <windows-vmnet8-ip>
-sudo hping3 -S -p 22 -c 10 <windows-vmnet8-ip>
-sudo hping3 -S -p 80 -c 35 <windows-vmnet8-ip>
-sudo ping -f <windows-vmnet8-ip>
+nmap -p 1-100 <windows-target-ip>
+sudo hping3 -S -p 22 -c 10 <windows-target-ip>
+sudo hping3 -S -p 80 -c 35 <windows-target-ip>
+sudo ping -f <windows-target-ip>
 ```
