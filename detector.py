@@ -23,6 +23,7 @@ import atexit
 import ctypes
 import ipaddress
 import os
+import re
 import socket
 import subprocess
 import threading
@@ -36,7 +37,7 @@ RULE_PREFIX = "ZT_IDPS_BLOCK_"
 
 
 def _get_local_host_ips():
-    ips = {"127.0.0.1", "192.168.1.1", "192.168.138.1"}
+    ips = {"127.0.0.1", "192.168.1.1", "192.168.138.1", "192.168.138.2"}
     try:
         hostname = socket.gethostname()
         _, _, addr_list = socket.gethostbyname_ex(hostname)
@@ -45,6 +46,26 @@ def _get_local_host_ips():
                 ips.add(addr)
     except Exception:
         pass
+    # Also auto-protect active Windows default gateways (e.g., 10.71.182.101, 192.168.43.1)
+    if os.name == "nt":
+        try:
+            out = subprocess.check_output(
+                ["ipconfig"], text=True, stderr=subprocess.DEVNULL, timeout=3
+            )
+            expect_gw_cont = False
+            for line in out.splitlines():
+                if "Default Gateway" in line or "IPv4 Address" in line:
+                    for match in re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", line):
+                        ips.add(match)
+                    expect_gw_cont = "Default Gateway" in line
+                elif expect_gw_cont and line.strip() and ":" not in line:
+                    # Handle IPv4 gateway printed on indented continuation line below IPv6 gateway
+                    for match in re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", line):
+                        ips.add(match)
+                else:
+                    expect_gw_cont = False
+        except Exception:
+            pass
     return ips
 
 
@@ -79,6 +100,7 @@ _port_events = defaultdict(deque)  # ip -> deque[(timestamp, dst_port)]
 _ssh_events = defaultdict(deque)   # ip -> deque[timestamp]
 _icmp_events = defaultdict(deque)  # ip -> deque[timestamp]
 _syn_events = defaultdict(deque)   # ip -> deque[timestamp]
+_outbound_peers = {}               # remote_ip -> last_outbound_timestamp
 
 # Engine status
 _stop_event = threading.Event()
@@ -87,7 +109,7 @@ firewall_enforcement_enabled = False
 
 # Scapy availability check
 try:
-    from scapy.all import ICMP, IP, TCP, conf, get_if_list, sniff
+    from scapy.all import ICMP, IP, TCP, UDP, conf, get_if_list, sniff
     REAL_MODE = True
 except Exception:
     REAL_MODE = False
@@ -97,6 +119,9 @@ except Exception:
         pass
 
     class TCP:
+        pass
+
+    class UDP:
         pass
 
     class ICMP:
@@ -271,6 +296,27 @@ def clear_all_firewall_rules():
     """Remove all firewall rules created by this ZT-IDPS session."""
     for ip in list(firewall_blocked):
         remove_firewall_block(ip)
+
+
+def _cleanup_stale_firewall_rules():
+    """Remove leftover ZT_IDPS_BLOCK_* rules from prior ungraceful exits."""
+    if os.name != "nt" or not is_admin():
+        return
+    try:
+        out = subprocess.check_output(
+            ["netsh", "advfirewall", "firewall", "show", "rule", "name=all"],
+            text=True, stderr=subprocess.DEVNULL, timeout=5,
+        )
+        for line in out.splitlines():
+            if RULE_PREFIX in line:
+                rule_name = line.split(":", 1)[1].strip()
+                if rule_name.startswith(RULE_PREFIX):
+                    subprocess.run(
+                        ["netsh", "advfirewall", "firewall", "delete", "rule", f"name={rule_name}"],
+                        capture_output=True, text=True, timeout=5,
+                    )
+    except Exception:
+        pass
 
 
 atexit.register(clear_all_firewall_rules)
@@ -451,12 +497,85 @@ def _prune_window(ip, now):
         _syn_events[ip].popleft()
 
 
+def _is_inbound_attack_or_unsolicited(pkt, src, src_addr, now):
+    """
+    Keep true Zero Trust inspection for unsolicited inbound packets (both LAN
+    and external), while ignoring return packets for outbound browser/OS
+    connections initiated by this host.
+    """
+    is_outbound_reply = (now - _outbound_peers.get(src, 0)) <= 120
+
+    if pkt.haslayer(TCP):
+        flags = int(pkt[TCP].flags)
+        is_syn_only = bool(flags & 0x02) and not bool(flags & 0x10)
+        if is_syn_only:
+            return True  # New inbound connection / scan / SYN flood — always inspect
+        # Ignore established ACK/FIN reply traffic from remote web/cloud servers
+        if is_outbound_reply or (not src_addr.is_private and int(pkt[TCP].sport) in (80, 443, 53)):
+            return False
+        # Ignore established ACK-only replies to already open private sockets
+        if bool(flags & 0x10) and not src_addr.is_private:
+            return False
+        return True
+
+    if pkt.haslayer(ICMP):
+        # ICMP type 8 = Echo Request (ping attack); type 0 = Echo Reply to our own ping
+        if int(pkt[ICMP].type) == 0 and (is_outbound_reply or not src_addr.is_private):
+            return False
+        return True
+
+    if pkt.haslayer(UDP):
+        sport = int(pkt[UDP].sport)
+        if sport in (67, 68) or is_outbound_reply or (not src_addr.is_private and sport in (53, 80, 443, 123)):
+            return False
+        return True
+
+    return not is_outbound_reply
+
+
 def handle_packet(pkt):
     if not pkt.haslayer(IP):
         return
 
     src = pkt[IP].src
+    dst = pkt[IP].dst
     now = time.time()
+
+    try:
+        src_addr = ipaddress.ip_address(src)
+        dst_addr = ipaddress.ip_address(dst)
+    except ValueError:
+        return
+
+    # Ignore broadcast, multicast (mDNS/SSDP), and link-local chatter
+    if (
+        dst_addr.is_multicast
+        or dst_addr.is_unspecified
+        or dst_addr.is_link_local
+        or dst == "255.255.255.255"
+        or dst.endswith(".255")
+        or src_addr.is_multicast
+        or src_addr.is_unspecified
+        or src_addr.is_link_local
+        or src.endswith(".255")
+    ):
+        return
+
+    # Record outbound traffic initiated by this host so its return replies are not flagged
+    if src in PROTECTED_SELF_IPS:
+        with _lock:
+            _init_trust(src)
+            trust_store[src]["packets"] += 1
+            _outbound_peers[dst] = now
+        return
+
+    # Only inspect traffic actually targeting this protected host
+    if dst not in PROTECTED_SELF_IPS:
+        return
+
+    # Exempt legitimate return traffic for outbound web/OS sessions while keeping Zero Trust for unsolicited probes
+    if not _is_inbound_attack_or_unsolicited(pkt, src, src_addr, now):
+        return
 
     with _lock:
         _init_trust(src)
@@ -610,6 +729,7 @@ def clear_session():
         _ssh_events.clear()
         _icmp_events.clear()
         _syn_events.clear()
+        _outbound_peers.clear()
 
 
 # ── ENGINE LIFECYCLE ─────────────────────────────────────────
@@ -623,6 +743,7 @@ def start(demo=False, iface=None):
         _demo_mode()
         return
 
+    _cleanup_stale_firewall_rules()
     _stop_event.clear()
     _last_capture_error = None
     _live_mode(iface if iface is not None else NETWORK_INTERFACE)
