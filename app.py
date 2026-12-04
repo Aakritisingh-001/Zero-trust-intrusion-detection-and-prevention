@@ -127,21 +127,43 @@ with st.sidebar:
     st.caption(f"Engine: {engine_text}")
     st.caption(f"Audit DB: `{db_alerts_total}` alerts | `{db_trust_total}` policy logs")
 
-    # Show Live Capture, Interface, Firewall & Kali controls ONLY when running in Live Mode
-    iface_options = detector.list_interfaces() if is_live else []
+    # Show Live Capture, Interface, Firewall & Kali controls when launched in Live Mode
+    show_live_panel = LIVE_MODE_ARG and detector.REAL_MODE
+    iface_options = detector.list_interfaces() if show_live_panel else []
     iface_labels = [lbl for lbl, _ in iface_options]
     iface_map = dict(iface_options)
     has_vmnet8 = any("192.168.138." in lbl or "vmnet8" in lbl.lower() for lbl in iface_labels)
 
-    if is_live and iface_labels:
+    if show_live_panel and iface_labels:
         chosen_lbl = st.selectbox("Capture Interface", iface_labels, index=0)
-        st.session_state.selected_iface = iface_map[chosen_lbl]
+        chosen_dev = iface_map[chosen_lbl]
+        if chosen_dev != st.session_state.get("selected_iface"):
+            st.session_state.selected_iface = chosen_dev
+            if is_live:
+                detector.stop_live()
+                threading.Thread(
+                    target=detector.start,
+                    kwargs={"demo": False, "iface": chosen_dev},
+                    daemon=True,
+                ).start()
+                st.rerun()
 
-        if st.button("Stop Live Capture"):
-            detector.stop_live()
-            st.session_state.live_enabled = False
-            detector.firewall_enforcement_enabled = False
-            st.rerun()
+        col_a, col_b = st.columns(2)
+        with col_a:
+            if st.button("Start Live") and not is_live:
+                st.session_state.live_enabled = True
+                threading.Thread(
+                    target=detector.start,
+                    kwargs={"demo": False, "iface": st.session_state.selected_iface},
+                    daemon=True,
+                ).start()
+                st.rerun()
+        with col_b:
+            if st.button("Stop Live") and is_live:
+                detector.stop_live()
+                st.session_state.live_enabled = False
+                detector.firewall_enforcement_enabled = False
+                st.rerun()
 
         if is_windows:
             st.caption(f"Admin Firewall: {'Enabled' if admin_ok else 'Disabled (Run as Admin)'}")
@@ -152,7 +174,7 @@ with st.sidebar:
             )
             detector.firewall_enforcement_enabled = bool(fw_toggle and admin_ok)
 
-    auto_refresh = st.checkbox("Auto-refresh (2s)", value=is_live) if is_live else False
+    auto_refresh = st.checkbox("Auto-refresh (2s)", value=is_live) if show_live_panel else False
 
     cap_err = detector.get_last_error()
     if cap_err:

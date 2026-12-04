@@ -116,44 +116,51 @@ def is_admin():
 def list_interfaces():
     """
     Return available capture interfaces as (label, scapy_name) tuples.
-    Prioritizes VMware VMnet8 so Kali NAT demos work out of the box,
-    while working safely on any teammate's laptop.
+    Prioritizes VMware VMnet8 first, then active Wi-Fi/Ethernet adapters,
+    skipping virtual noise adapters like WAN Miniport or Wi-Fi Direct.
     """
     if not REAL_MODE:
         return [("Demo / Cloud Mode (No Packet Driver)", None)]
 
-    choices = []
     vmnet8_entry = None
+    wifi_entries = []
+    other_entries = []
+    skip_words = ("loopback", "wan miniport", "wi-fi direct", "bluetooth")
+
     try:
         if conf is not None and hasattr(conf, "ifaces"):
             for iface_obj in conf.ifaces.values():
                 desc = getattr(iface_obj, "description", "") or getattr(iface_obj, "name", "")
                 dev = getattr(iface_obj, "network_name", None) or getattr(iface_obj, "name", None)
                 ip_addr = getattr(iface_obj, "ip", "") or ""
-                if not dev or "loopback" in desc.lower():
+                d_low = desc.lower()
+                if not dev or any(w in d_low for w in skip_words):
                     continue
                 label = f"{desc} ({ip_addr})" if ip_addr and ip_addr != "0.0.0.0" else desc
-                if "vmnet8" in desc.lower() or "192.168.138." in str(ip_addr):
-                    vmnet8_entry = (f"{label} [Recommended: VMware NAT]", dev)
+                if "vmnet8" in d_low or "192.168.138." in str(ip_addr):
+                    vmnet8_entry = (f"{label} [VMware NAT]", dev)
+                elif ("wi-fi" in d_low or "wireless" in d_low or "wlan" in d_low) and not str(ip_addr).startswith("169.254."):
+                    wifi_entries.append((f"{label} [Wi-Fi]", dev))
                 else:
-                    choices.append((label, dev))
+                    other_entries.append((label, dev))
     except Exception:
         pass
 
-    if not choices and vmnet8_entry is None:
+    if not wifi_entries and not other_entries and vmnet8_entry is None:
         try:
             for dev in get_if_list():
                 if "D2A922F5-B1A4-432E-B3EB-3B8FF4CC107D" in dev:
-                    vmnet8_entry = ("VMware Network Adapter VMnet8 [Recommended]", dev)
+                    vmnet8_entry = ("VMware Network Adapter VMnet8 [VMware NAT]", dev)
                 else:
-                    choices.append((dev, dev))
+                    other_entries.append((dev, dev))
         except Exception:
             pass
 
     ordered = []
     if vmnet8_entry:
         ordered.append(vmnet8_entry)
-    ordered.extend(choices)
+    ordered.extend(wifi_entries)
+    ordered.extend(other_entries)
     ordered.append(("System Default (Auto)", None))
     return ordered
 
