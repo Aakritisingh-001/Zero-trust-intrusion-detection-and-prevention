@@ -6,6 +6,8 @@ Run (Live Mode):  python -m streamlit run app.py -- --live
 """
 
 import datetime
+import ipaddress
+import os
 import random
 import sys
 import threading
@@ -30,7 +32,8 @@ st.set_page_config(
 st.markdown(
     """
 <style>
-  #MainMenu, footer, header { visibility: hidden; }
+  #MainMenu, footer { visibility: hidden; }
+  header[data-testid="stHeader"] { background: transparent; }
   .block-container { padding: 1rem 2rem 1.2rem; }
 
   section[data-testid="stSidebar"] > div { background: #0f172a; }
@@ -106,94 +109,90 @@ with st.sidebar:
 
     is_live = st.session_state.get("live_enabled", False) and detector.REAL_MODE
     admin_ok = detector.is_admin()
+    is_windows = os.name == "nt"
     db_alerts_total, db_trust_total = logger_db.get_db_counts()
 
-    st.markdown(f"**Mode: {'LIVE CAPTURE' if is_live else 'DEMO MODE'}**")
-    st.caption(f"Uptime: `{uptime()}`")
-    st.caption(f"Packet Capture: {'Active (Scapy)' if detector.REAL_MODE else 'Inactive (Demo/Cloud)'}")
-    st.caption(f"Admin Rights: {'Yes' if admin_ok else 'No'}")
-    st.caption(f"SQLite Logs: `{db_alerts_total}` alerts | `{db_trust_total}` policy logs")
+    if is_live:
+        mode_text = "LIVE CAPTURE"
+        engine_text = "Scapy / Npcap Packet Capture"
+    elif is_windows:
+        mode_text = "DEMO MODE"
+        engine_text = "Interactive Simulation"
+    else:
+        mode_text = "CLOUD SIMULATION"
+        engine_text = "Interactive Zero Trust Engine"
 
-    # Interface selector & Live Capture controls
-    iface_options = detector.list_interfaces()
+    st.markdown(f"**Mode: {mode_text}**")
+    st.caption(f"Uptime: `{uptime()}`")
+    st.caption(f"Engine: {engine_text}")
+    st.caption(f"Audit DB: `{db_alerts_total}` alerts | `{db_trust_total}` policy logs")
+
+    # Show Live Capture, Interface, Firewall & Kali controls ONLY when running in Live Mode
+    iface_options = detector.list_interfaces() if is_live else []
     iface_labels = [lbl for lbl, _ in iface_options]
     iface_map = dict(iface_options)
-    if detector.REAL_MODE and iface_labels:
+    has_vmnet8 = any("192.168.138." in lbl or "vmnet8" in lbl.lower() for lbl in iface_labels)
+
+    if is_live and iface_labels:
         chosen_lbl = st.selectbox("Capture Interface", iface_labels, index=0)
         st.session_state.selected_iface = iface_map[chosen_lbl]
 
-        col_a, col_b = st.columns(2)
-        with col_a:
-            if st.button("Start Live") and not is_live:
-                st.session_state.live_enabled = True
-                threading.Thread(
-                    target=detector.start,
-                    kwargs={"demo": False, "iface": st.session_state.selected_iface},
-                    daemon=True,
-                ).start()
-                st.rerun()
-        with col_b:
-            if st.button("Stop Live") and is_live:
-                detector.stop_live()
-                st.session_state.live_enabled = False
-                st.rerun()
+        if st.button("Stop Live Capture"):
+            detector.stop_live()
+            st.session_state.live_enabled = False
+            detector.firewall_enforcement_enabled = False
+            st.rerun()
 
-    # Active Firewall Prevention toggle
-    fw_default = detector.firewall_enforcement_enabled
-    fw_toggle = st.checkbox(
-        "Active Windows Firewall Block",
-        value=fw_default,
-        disabled=(not admin_ok),
-        help="Requires Live Mode + Administrator. Actually blocks attacking lab IPs in Windows Firewall.",
-    )
-    detector.firewall_enforcement_enabled = bool(fw_toggle and admin_ok)
+        if is_windows:
+            st.caption(f"Admin Firewall: {'Enabled' if admin_ok else 'Disabled (Run as Admin)'}")
+            fw_toggle = st.checkbox(
+                "Active Windows Firewall Block",
+                value=detector.firewall_enforcement_enabled,
+                disabled=(not admin_ok),
+            )
+            detector.firewall_enforcement_enabled = bool(fw_toggle and admin_ok)
 
-    auto_refresh = st.checkbox(
-        "Auto-refresh (2s)",
-        value=is_live,
-        help="Automatically refreshes dashboard every 2 seconds during live capture.",
-    )
+    auto_refresh = st.checkbox("Auto-refresh (2s)", value=is_live) if is_live else False
 
     cap_err = detector.get_last_error()
     if cap_err:
         st.warning(f"Capture notice: {cap_err}")
 
-    st.divider()
-
-    # Kali VM Live Demo Controls
-    st.markdown("**Kali VM Demo Control**")
-    KALI_IP = "192.168.138.135"
-    kali_trusted = KALI_IP in detector.TRUSTED_IPS
-    if kali_trusted:
-        st.markdown(
-            f"""
-            <div style='background:#14532d;border-radius:6px;padding:8px 10px;
-                        margin-bottom:6px;font-size:11px;color:#86efac'>
-              Kali VM ({KALI_IP}) is TRUSTED<br>
-              <span style='color:#4ade80'>Layer 2 behavioral monitoring active</span>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        if st.button("Untrust Kali (Layer 1 Demo)"):
-            detector.untrust_ip(KALI_IP, reason="Switched to Layer 1 ZT Gate demo")
-            detector.clear_session()
-            st.rerun()
-    else:
-        st.markdown(
-            f"""
-            <div style='background:#4c1d1d;border-radius:6px;padding:8px 10px;
-                        margin-bottom:6px;font-size:11px;color:#fca5a5'>
-              Kali VM ({KALI_IP}) is UNTRUSTED<br>
-              <span style='color:#f87171'>Layer 1 ZT Gate blocks first packet</span>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        if st.button("Trust Kali VM (Layer 2 Demo)"):
-            detector.clear_session()
-            detector.trust_ip(KALI_IP, reason="Added Kali VM for Layer 2 insider-threat demo")
-            st.rerun()
+    if is_live and has_vmnet8:
+        st.divider()
+        st.markdown("**Kali VM Control**")
+        KALI_IP = "192.168.138.135"
+        kali_trusted = KALI_IP in detector.TRUSTED_IPS
+        if kali_trusted:
+            st.markdown(
+                f"""
+                <div style='background:#14532d;border-radius:6px;padding:8px 10px;
+                            margin-bottom:6px;font-size:11px;color:#86efac'>
+                  Kali VM ({KALI_IP}) is TRUSTED<br>
+                  <span style='color:#4ade80'>Layer 2 behavioral monitoring active</span>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            if st.button("Untrust Kali (Layer 1 Demo)"):
+                detector.untrust_ip(KALI_IP, reason="Switched to Layer 1 ZT Gate demo")
+                detector.clear_session()
+                st.rerun()
+        else:
+            st.markdown(
+                f"""
+                <div style='background:#4c1d1d;border-radius:6px;padding:8px 10px;
+                            margin-bottom:6px;font-size:11px;color:#fca5a5'>
+                  Kali VM ({KALI_IP}) is UNTRUSTED<br>
+                  <span style='color:#f87171'>Layer 1 ZT Gate blocks first packet</span>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            if st.button("Trust Kali VM (Layer 2 Demo)"):
+                detector.clear_session()
+                detector.trust_ip(KALI_IP, reason="Added Kali VM for Layer 2 insider-threat demo")
+                st.rerun()
 
     st.divider()
 
@@ -249,7 +248,9 @@ zt_blocked = sum(1 for a in all_alerts if a["Layer"] == "ZT Gate")
 behavioral = sum(1 for a in all_alerts if a["Layer"] == "Behavioral")
 blocked_c = sum(1 for a in all_alerts if a["Action"] == "BLOCK")
 restrict_c = sum(1 for a in all_alerts if a["Action"] == "RESTRICT")
-fw_count = len(detector.firewall_blocked)
+quarantined_ips = [
+    ip for ip, info in detector.trust_store.items() if info.get("status") == "BLOCKED"
+]
 
 c1, c2, c3, c4, c5, c6 = st.columns(6)
 c1.metric("Total Alerts", total, "All events")
@@ -257,7 +258,10 @@ c2.metric("L1 Blocked", zt_blocked, "ZT Gate")
 c3.metric("L2 Alerts", behavioral, "60s window")
 c4.metric("Policy Block", blocked_c, "Score < 30")
 c5.metric("Restricted", restrict_c, "Score 30-69")
-c6.metric("OS Blocked", fw_count, "Firewall")
+if detector.firewall_enforcement_enabled:
+    c6.metric("OS Blocked", len(detector.firewall_blocked), "Firewall")
+else:
+    c6.metric("Quarantined", len(quarantined_ips), "Blocked IPs")
 
 st.markdown("<div style='height:4px'></div>", unsafe_allow_html=True)
 
@@ -366,13 +370,20 @@ with tab_live:
         if ts:
             rows = []
             for ip, info in ts.items():
-                fw_state = "OS Blocked" if ip in detector.firewall_blocked else "—"
+                if ip in detector.firewall_blocked:
+                    enf_state = "OS Blocked"
+                elif info.get("status") == "BLOCKED":
+                    enf_state = "Quarantined"
+                elif info.get("status") == "SUSPICIOUS":
+                    enf_state = "Restricted"
+                else:
+                    enf_state = "Allowed"
                 rows.append({
                     "IP Address": ip,
                     "Score": info.get("score", 0),
                     "Status": info.get("status", "BLOCKED"),
                     "Policy": detector._policy_action(ip),
-                    "Firewall": fw_state,
+                    "Enforcement": enf_state,
                     "Viol.": info.get("violations", 0),
                     "Pkts": info.get("packets", 0),
                     "First Seen": info.get("first_seen", "—"),
@@ -380,11 +391,11 @@ with tab_live:
             df_trust = pd.DataFrame(rows).sort_values("Score")
 
             def colour_status(val):
-                if val in ("TRUSTED", "ALLOW"):
+                if val in ("TRUSTED", "ALLOW", "Allowed"):
                     return "color:#16a34a; font-weight:bold"
-                if val in ("SUSPICIOUS", "RESTRICT"):
+                if val in ("SUSPICIOUS", "RESTRICT", "Restricted"):
                     return "color:#d97706; font-weight:bold"
-                if val in ("BLOCKED", "BLOCK", "OS Blocked"):
+                if val in ("BLOCKED", "BLOCK", "OS Blocked", "Quarantined"):
                     return "color:#dc2626; font-weight:bold"
                 return ""
 
@@ -399,7 +410,7 @@ with tab_live:
 
             styled_trust = (
                 df_trust.style
-                .map(colour_status, subset=["Status", "Policy", "Firewall"])
+                .map(colour_status, subset=["Status", "Policy", "Enforcement"])
                 .map(colour_score, subset=["Score"])
             )
             st.dataframe(
@@ -411,7 +422,7 @@ with tab_live:
                     "Score": st.column_config.NumberColumn("Score", width="small"),
                     "Status": st.column_config.TextColumn("Status", width="medium"),
                     "Policy": st.column_config.TextColumn("Policy", width="small"),
-                    "Firewall": st.column_config.TextColumn("Firewall", width="small"),
+                    "Enforcement": st.column_config.TextColumn("Enforcement", width="small"),
                     "Viol.": st.column_config.NumberColumn("Viol.", width="small"),
                     "Pkts": st.column_config.NumberColumn("Pkts", width="small"),
                     "First Seen": st.column_config.TextColumn("First Seen", width="small"),
@@ -568,7 +579,16 @@ with tab_firewall:
             selected_ip = st.selectbox("Select Seen IP Address", seen_ips)
             info = detector.trust_store[selected_ip]
             cur_policy = detector._policy_action(selected_ip)
-            os_fw_state = "Active in Windows Firewall" if selected_ip in detector.firewall_blocked else "Not in OS Firewall"
+            if selected_ip in detector.firewall_blocked:
+                enf_txt = "Active in Windows Firewall"
+            elif detector.firewall_enforcement_enabled:
+                enf_txt = "Not in OS Firewall"
+            elif info["status"] == "BLOCKED":
+                enf_txt = "Quarantined (Policy Block)"
+            elif info["status"] == "SUSPICIOUS":
+                enf_txt = "Restricted (Monitored)"
+            else:
+                enf_txt = "Permitted (Allowed)"
 
             st.markdown(
                 f"""
@@ -577,7 +597,7 @@ with tab_firewall:
                   <b>IP:</b> {selected_ip} &nbsp;|&nbsp;
                   <b>Trust Score:</b> {info['score']}/100 &nbsp;|&nbsp;
                   <b>Policy:</b> {cur_policy}<br>
-                  <span style='font-size:11px;color:#94a3b8'>Firewall Status: {os_fw_state}</span>
+                  <span style='font-size:11px;color:#94a3b8'>Enforcement: {enf_txt}</span>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -604,28 +624,43 @@ with tab_firewall:
         else:
             st.info("No IPs seen yet.")
 
-        st.markdown("**Active Windows Firewall Rules**")
-        if detector.firewall_blocked:
-            fw_rows = [
-                {"Blocked IP": ip, "Rule Name": f"{detector.RULE_PREFIX}{ip}"}
-                for ip in sorted(detector.firewall_blocked)
-            ]
-            st.dataframe(pd.DataFrame(fw_rows), hide_index=True, width="stretch")
-            if st.button("Clean All Firewall Rules"):
-                detector.clear_all_firewall_rules()
-                st.success("All firewall rules removed.")
-                st.rerun()
+        if detector.firewall_enforcement_enabled:
+            st.markdown("**Active Windows Firewall Rules**")
+            if detector.firewall_blocked:
+                fw_rows = [
+                    {"Blocked IP": ip, "Rule Name": f"{detector.RULE_PREFIX}{ip}"}
+                    for ip in sorted(detector.firewall_blocked)
+                ]
+                st.dataframe(pd.DataFrame(fw_rows), hide_index=True, width="stretch")
+                if st.button("Clean All Firewall Rules"):
+                    detector.clear_all_firewall_rules()
+                    st.success("All firewall rules removed.")
+                    st.rerun()
+            else:
+                st.caption("None active.")
         else:
-            st.caption("None active.")
+            st.markdown("**Quarantined IPs (Policy Block)**")
+            if quarantined_ips:
+                q_rows = [
+                    {"Blocked IP": ip, "Score": detector.trust_store[ip]["score"], "Violations": detector.trust_store[ip]["violations"]}
+                    for ip in sorted(quarantined_ips)
+                ]
+                st.dataframe(pd.DataFrame(q_rows), hide_index=True, width="stretch")
+            else:
+                st.caption("No quarantined IPs.")
 
     with col_wl:
         st.markdown("#### Layer 1 Trusted Whitelist (`TRUSTED_IPS`)")
         new_ip = st.text_input("Allow New IP Address", placeholder="e.g. 192.168.138.135")
         if st.button("Add IP to Whitelist"):
-            if new_ip.strip():
-                detector.trust_ip(new_ip.strip(), reason="Whitelisted via Access Control tab")
-                st.success(f"Added {new_ip.strip()} to trusted whitelist (Score 100 / ALLOW).")
+            candidate = new_ip.strip()
+            try:
+                ipaddress.ip_address(candidate)
+                detector.trust_ip(candidate, reason="Whitelisted via Access Control tab")
+                st.success(f"Added {candidate} to trusted whitelist (Score 100 / ALLOW).")
                 st.rerun()
+            except ValueError:
+                st.error("Enter a valid IPv4 or IPv6 address (e.g. 192.168.138.135).")
 
         st.markdown("**Whitelisted Devices:**")
         wl_rows = []
