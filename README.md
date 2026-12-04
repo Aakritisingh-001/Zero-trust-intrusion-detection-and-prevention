@@ -3,7 +3,6 @@
 > **Core Principle:** *"Never Trust, Always Verify"* — Two-layer Zero Trust network security combining continuous per-packet identity verification, 60-second sliding-window behavioral detection, dynamic trust scoring (`ALLOW` / `RESTRICT` / `BLOCK`), active Windows Firewall blocking with 1-click unblock/allow, and persistent SQLite audit logging.
 
 - **Live Deployed App:** https://zero-trust-intrusion-detection-and-prevention-cmv5yvbpbn64joyy.streamlit.app/
-- **GitHub Repository:** https://github.com/Aakritisingh-001/Zero-trust-intrusion-detection-and-prevention
 
 ---
 
@@ -40,7 +39,7 @@
 
 ---
 
-## Quick Setup (Windows / Any Group Member's Laptop)
+## Installation & Usage (Windows)
 
 1. **Clone the repository**
    ```powershell
@@ -51,12 +50,12 @@
    ```powershell
    python -m pip install -r requirements.txt
    ```
-3. **Demo & Simulation Mode (Offline / Cloud)**
+3. **Demo & Simulation Mode**
    - Double-click `START_DEMO.bat` or run:
      ```powershell
      python -m streamlit run app.py
      ```
-4. **Live Packet Capture & Firewall Prevention Mode (Kali VM / LAN Demo)**
+4. **Live Packet Capture & Firewall Prevention Mode**
    - Install **Npcap** (`https://npcap.com`) with *WinPcap API-compatible Mode* enabled.
    - Double-click `START_LIVE.bat` (auto-requests Administrator access) or run as Administrator:
      ```powershell
@@ -65,14 +64,13 @@
 
 ---
 
-## Live Kali VM Attack Demo Commands
+## Attack Testing Commands
 
 ```bash
-# 1. Layer 1 (ZT Gate + Active Firewall Block) — Kali untrusted by default
+# 1. Layer 1 (ZT Gate + Active Firewall Block) — untrusted source by default
 ping <windows-target-ip>
 
-# 2. Switch to "Firewall & Access Control" tab and click "Unblock & Allow"
-#    (or click "Trust Kali VM (Layer 2 Demo)" in the sidebar), then run:
+# 2. Allow the host via "Firewall & Access Control" -> "Unblock & Allow", then test Layer 2:
 nmap -p 1-100 <windows-target-ip>
 sudo hping3 -S -p 22 -c 10 <windows-target-ip>
 sudo hping3 -S -p 80 -c 35 <windows-target-ip>
